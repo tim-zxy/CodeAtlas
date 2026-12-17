@@ -940,7 +940,8 @@ function submitResult(
       });
       if (input.domains) {
         checkPlan(items, input.domains, planningPaths, kinds, [], input.planQuality === true, actions && publishedPlanPeers(actions), true, markdownMode);
-        if (workflowRunLanguage) checkWorkflowPlanEvidence(db,String(task.run_id),input,items,planningPathsByRepository,undefined,markdownMode);
+        if (workflowRunLanguage) checkWorkflowPlanEvidence(db,String(task.run_id),input,items,planningPathsByRepository,
+          undefined,markdownMode,task.operation === "generate");
         const global = insertDomain(db, String(task.run_id), null, {
           key: "@global", title: task.language === "zh-CN" ? "工程知识" : "Project knowledge",
         }, 0);

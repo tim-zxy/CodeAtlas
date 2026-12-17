@@ -10,6 +10,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { generate, openProfile } from "../dist/core.js";
 import { control } from "../dist/control.js";
 import { lockedPlan } from "../dist/plan-amendment.js";
+import { checkWorkflowPlanEvidence } from "../dist/planning.js";
 import { submissionRepairOf } from "../dist/public-diagnostic.js";
 import { submit } from "../dist/submit.js";
 import { taskSource } from "../dist/task-source.js";
@@ -363,7 +364,7 @@ test("a Markdown plan corrects artifact kinds and claim metadata on the same lea
   };
   const accepted = { items: [...wiki, card] };
   const attempt = checkpoint(planner);
-  function rejected(result, message, field) {
+  function rejected(result, message, field, inspect = () => {}) {
     assert.throws(() => send(planner, result), error => {
       assert.equal(error.message, message);
       const repair = submissionRepairOf(error);
@@ -371,6 +372,7 @@ test("a Markdown plan corrects artifact kinds and claim metadata on the same lea
       assert.ok(!JSON.stringify(repair).includes("model-kind-sentinel"));
       assert.ok(!JSON.stringify(repair).includes("claim-metadata-sentinel"));
       assert.ok(!JSON.stringify(repair).includes("unlisted-source-sentinel"));
+      inspect(repair);
       return true;
     });
     assert.deepEqual(checkpoint(planner), attempt);
@@ -384,7 +386,25 @@ test("a Markdown plan corrects artifact kinds and claim metadata on the same lea
     "PLAN_SOURCE_OUTSIDE_SNAPSHOT", "result.items[2].sourceCandidates[" + card.sourceCandidates.length + "]");
   const otherDomainIndex = wiki[1].evidence[0];
   assert.notEqual(otherDomainIndex, card.evidence[0]);
-  rejected({items: [...wiki, {...card, evidence:[otherDomainIndex]}]}, "UNSUPPORTED_PLAN_TOPIC", "result.items[2].evidence");
+  const wrongCard = {...card, evidence:[otherDomainIndex]};
+  rejected({items: [...wiki,wrongCard]}, "UNSUPPORTED_PLAN_TOPIC", "result.items[2].evidence",repair=>{
+    assert.equal(repair.problems,undefined);
+  });
+  const wrongOtherWiki = {...wiki[1], evidence:[99998]};
+  rejected({items: [wiki[0],wrongOtherWiki,wrongCard]}, "UNSUPPORTED_PLAN_TOPIC", "result.items[1].evidence",repair=>{
+    assert.deepEqual(repair.problems.map(problem=>problem.field),["result.items[1].evidence","result.items[2].evidence"]);
+    assert.deepEqual(repair.problems[0],{field:repair.field,reason:repair.reason});
+    assert.match(repair.problems[0].reason,new RegExp(`Eligible indices:.*\\b${otherDomainIndex}\\b`));
+    assert.match(repair.problems[1].reason,new RegExp(`Eligible indices:.*\\b${card.evidence[0]}\\b`));
+  });
+  assert.throws(()=>checkWorkflowPlanEvidence(db,run.runId,planner.input,
+    Array.from({length:14},()=>wrongCard),new Map(),undefined,true,true),error=>{
+    const repair = submissionRepairOf(error);
+    assert.equal(error.message,"UNSUPPORTED_PLAN_TOPIC");
+    assert.deepEqual(repair.problems.map(problem=>problem.field),
+      Array.from({length:12},(_,index)=>`result.items[${index}].evidence`));
+    return true;
+  });
   assert.equal(send(planner, accepted).accepted, true);
   const plan = lockedPlan(db, run.runId);
   assert.equal(plan.version, 1);

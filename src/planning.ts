@@ -301,25 +301,29 @@ export function workflowPlanPaths(db: DatabaseSync, input: {
 
 export function checkWorkflowPlanEvidence(db: DatabaseSync, runId: string, input: {
   sources?: unknown; domains: Domain[]; overviewTask: string;
-}, items: PlanItem[], paths: Map<string,string[]>, draftRefs?:{repositoryId?:string}[], reportEvidenceRepair = false) {
+}, items: PlanItem[], paths: Map<string,string[]>, draftRefs?:{repositoryId?:string}[], reportEvidenceRepair = false,
+  batchEvidenceRepair = false) {
   const evidenceByDomain = new Map(input.domains.map(domain=>[domain.key,domain.evidence]));
   const overview = input.sources && !draftRefs ? db.prepare(`select output_json from run_tasks where id=? and run_id=?
     and task_type='ProjectUnderstanding' and state='SUCCEEDED'`).get(input.overviewTask,runId) : undefined;
   const refs: {repositoryId?:string}[] = draftRefs ?? (overview ? JSON.parse(String(overview.output_json)).refs : []);
+  const batch = batchEvidenceRepair && reportEvidenceRepair && !input.sources && !draftRefs;
+  const problems: {field:string;reason:string}[] = [];
   for (const [itemIndex, item] of items.entries()) {
     const relatedEvidence = evidenceByDomain.get(item.parentKey!);
     const evidence = item.evidence?.filter(index=>draftRefs ? !!draftRefs[index] : relatedEvidence?.includes(index));
     if (!evidence?.length) {
-      const error = Error("UNSUPPORTED_PLAN_TOPIC");
-      if (reportEvidenceRepair) {
-        const allowed = [...new Set((relatedEvidence ?? []).filter(index => Number.isSafeInteger(index) && index >= 0))].slice(0,16);
-        withSubmissionRepair(error, {
-          field: "result.items[" + itemIndex + "].evidence",
-          reason: "Choose at least one Overview evidence index from this item's parent domain." +
-            (allowed.length ? " Eligible indices: " + allowed.join(", ") + "." : ""),
-        });
-      }
-      throw error;
+      if (!reportEvidenceRepair) throw Error("UNSUPPORTED_PLAN_TOPIC");
+      const allowed = [...new Set((relatedEvidence ?? []).filter(index => Number.isSafeInteger(index) && index >= 0))].slice(0,16);
+      const problem = {
+        field: "result.items[" + itemIndex + "].evidence",
+        reason: "Choose at least one Overview evidence index from this item's parent domain." +
+          (allowed.length ? " Eligible indices: " + allowed.join(", ") + "." : ""),
+      };
+      if (!batch) throw withSubmissionRepair(Error("UNSUPPORTED_PLAN_TOPIC"),problem);
+      problems.push(problem);
+      if (problems.length === 12) break;
+      continue;
     }
     if (!input.sources) continue;
     const repositories = [...new Set(evidence.flatMap(index=>refs[index]?.repositoryId ?? []))];
@@ -327,6 +331,9 @@ export function checkWorkflowPlanEvidence(db: DatabaseSync, runId: string, input
       paths.get(repositoryId)?.some(source=>source === path || (path.endsWith("/") && source.startsWith(path))))))
       throw Error("PLAN_SOURCE_OUTSIDE_DOMAIN");
   }
+  if (problems.length) throw withSubmissionRepair(Error("UNSUPPORTED_PLAN_TOPIC"),{
+    ...problems[0], ...(problems.length > 1 ? {problems} : {}),
+  });
 }
 
 export function insertDomain(db: DatabaseSync, run: string, parent: string | null, domain: { key: string; title: string }, position: number) {
