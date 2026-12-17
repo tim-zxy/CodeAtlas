@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import { generate, openProfile } from "../dist/core.js";
 import { control } from "../dist/control.js";
@@ -50,7 +52,7 @@ function fixture(t, generateRun = generate, artifacts = ["wiki"]) {
   git("init", "-q");
   git("add", ".");
   git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Pinned fixture");
-  db = openProfile(join(base, "profile"));
+  db = openProfile(join(base, "profiles", "default"));
   const run = generateRun(db, repo, "domain-locators-guard", "en-US", {
     executor: "host", depth: "standard", snapshotMode: "committed", workflow: "markdown-v1",
     planOnly: true, artifacts,
@@ -68,7 +70,7 @@ function fixture(t, generateRun = generate, artifacts = ["wiki"]) {
   const countVerified = () => db.prepare(
     "select count(*) n from source_references where task_id in (select id from run_tasks where run_id=?) and role='VERIFIED'",
   ).get(run.runId).n;
-  return { db, run, take, read, send, checkpoint, countPlans, countVerified };
+  return { base, repo, db, run, take, read, send, checkpoint, countPlans, countVerified };
 }
 
 const engine = { path: "src/engine.js", start: 1, end: 3 };
@@ -285,6 +287,59 @@ test("domain-locators preserves per-domain roles, validates direct omissions and
   assert.throws(() => take("isolated-author"), /RUN_UNAVAILABLE/);
   assert.throws(() => control(db, run.runId, "resume", { ...binding, fingerprint: "0".repeat(64) }), /STALE_PLAN/);
   assert.equal(db.prepare("select state from generation_runs where id=?").get(run.runId).state, "PLANNED");
+});
+
+test("Overview reports independent shape errors in one native MCP rejection", async t => {
+  const {base,repo,run,read,checkpoint,countPlans,countVerified} = fixture(t);
+  const client = new Client({name:"overview-shape-fixture",version:"1"});
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !/CODEATLAS_|API_KEY|TOKEN|SECRET|PASSWORD|PROXY/iu.test(key)));
+  try {
+    await client.connect(new StdioClientTransport({
+      command:process.execPath,args:["dist/cli.js","mcp","serve","--home",base,"--profile","default"],
+      env:{...env,CODEATLAS_REPOSITORY:repo,CODEATLAS_HOST_EXECUTION:"1"},
+    }));
+    async function call(name, args) {
+      const result = await client.callTool({name,arguments:args});
+      return {failed:Boolean(result.isError),body:JSON.parse(result.content[0].text)};
+    }
+    const claimed = await call("claim_generation_tasks",{runId:run.runId});
+    assert.equal(claimed.failed,false);
+    const task = claimed.body;
+    assert.equal(task.taskType,"ProjectUnderstanding");
+    const binding = {taskId:task.taskId,leaseId:task.leaseId,epoch:task.claimEpoch};
+    const active = checkpoint(task);
+    const valid = draft(task);
+    const sentinel = "SYNTHETIC_PRIVATE_SHAPE_SENTINEL";
+    const broken = {...structuredClone(valid),[sentinel]:sentinel,taskId:sentinel,dependencyResults:[sentinel]};
+    broken.understanding.purpose.evidence[0].start = 0;
+    broken.domains[0].evidence = Array.from({length:17},()=>({...engine,entryPoint:true}));
+    const rejected = await call("submit_generation_result",{...binding,result:broken});
+    assert.equal(rejected.failed,true);
+    assert.equal(rejected.body.error,"INVALID_LOCATOR_OVERVIEW");
+    assert.ok(!JSON.stringify(rejected.body).includes(sentinel));
+    const {field,reason,problems} = rejected.body.diagnostic;
+    assert.deepEqual(problems[0],{field,reason});
+    assert.deepEqual(problems.map(problem=>problem.field),[
+      "result.understanding.purpose.evidence[0].start","result.domains[0].evidence",
+      "result","result.taskId","result.dependencyResults",
+    ]);
+    const overflow = await call("submit_generation_result",{...binding,result:{...valid,
+      understanding:{...valid.understanding,stack:Array.from({length:20},()=>({text:"fixture",evidence:[]}))},
+    }});
+    assert.equal(overflow.failed,true);
+    assert.equal(overflow.body.diagnostic.problems.length,12);
+    assert.equal(overflow.body.diagnostic.field,"result.understanding.stack[0].evidence");
+    assert.deepEqual(checkpoint(task),active);
+    assert.equal(countVerified(),0);
+    assert.equal(countPlans(),0);
+    for (const locator of [engine,readme,queueTest,docs])
+      read(task,locator.path,locator.start,locator.end-locator.start+1);
+    const accepted = await call("submit_generation_result",{...binding,result:valid});
+    assert.equal(accepted.failed,false);
+    assert.equal(accepted.body.accepted,true);
+    assert.equal(countPlans(),1);
+  } finally { await client.close(); }
 });
 
 test("a Markdown plan corrects artifact kinds and claim metadata on the same lease before locking", t => {

@@ -42,6 +42,7 @@ const claimOnlyFields = new Set([
 const understandingGroups = ["stack","domains","modules","entryPoints","terms","configuration","commands","keyFacts"] as const;
 const maximumOverviewReferences = 128;
 const maximumReadProblems = 12;
+const maximumShapeProblems = 12;
 
 function fail(message: string, field: string, reason: string, code: PublicDiagnosticCode = "OUTPUT_INVALID"): never {
   throw withDiagnostic(withSubmissionRepair(Error(message),{field,reason}),code);
@@ -50,6 +51,37 @@ function fail(message: string, field: string, reason: string, code: PublicDiagno
 function resultField(path: readonly PropertyKey[]) {
   return path.reduce<string>((field, part) => typeof part === "number" ? `${field}[${part}]`
     : typeof part === "string" && /^[a-zA-Z][a-zA-Z0-9]*$/.test(part) ? `${field}.${part}` : field, "result");
+}
+
+function rejectOverviewShape(issues: readonly z.ZodIssue[]): never {
+  const problems = new Map<string, {field:string;reason:string}>();
+  function add(field: string, reason: string) {
+    const key = JSON.stringify([field,reason]);
+    if (problems.size < maximumShapeProblems && !problems.has(key)) problems.set(key,{field,reason});
+  }
+  const claimOnlyReason = "Remove this claim-only field from the result.";
+  for (const issue of issues) {
+    if (problems.size === maximumShapeProblems) break;
+    const field = resultField(issue.path);
+    if (issue.code === "unrecognized_keys") {
+      const unknownKeyReason = "Remove fields outside the declared domain locator shape.";
+      if (issue.path.length) add(field,unknownKeyReason);
+      else for (const key of issue.keys) {
+        // Preserve Zod's original key order without exposing unrecognized input.
+        if (claimOnlyFields.has(key)) add(`result.${key}`,claimOnlyReason);
+        else add(field,unknownKeyReason);
+      }
+      continue;
+    }
+    const reason = issue.code === "too_big" && typeof issue.maximum === "number" && Number.isSafeInteger(issue.maximum)
+      ? "Maximum allowed for this field: " + issue.maximum + (issue.origin === "array" ? " entries." : issue.origin === "string" ? " characters." : ".")
+      : "Use the declared domain locator shape, repo-relative paths, and ordered one-based line numbers.";
+    add(field,reason);
+  }
+  const all = [...problems.values()];
+  throw withDiagnostic(withSubmissionRepair(Error("INVALID_LOCATOR_OVERVIEW"),{
+    ...all[0], ...(all.length > 1 ? {problems:all} : {}),
+  }),"OUTPUT_INVALID");
 }
 
 export function isUnmarkedLocatorOverview(wire: unknown) {
@@ -68,16 +100,7 @@ export function normalizeLocatorOverview(db: DatabaseSync, taskId: string, epoch
     }
   }
   const parsed = wireSchema.safeParse(wire);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    if (!issue.path.length && issue.code === "unrecognized_keys" && claimOnlyFields.has(issue.keys[0]))
-      fail("INVALID_LOCATOR_OVERVIEW",`result.${issue.keys[0]}`,"Remove this claim-only field from the result.");
-    const reason = issue.code === "unrecognized_keys" ? "Remove fields outside the declared domain locator shape."
-      : issue.code === "too_big" && typeof issue.maximum === "number" && Number.isSafeInteger(issue.maximum)
-        ? "Maximum allowed for this field: " + issue.maximum + (issue.origin === "array" ? " entries." : issue.origin === "string" ? " characters." : ".")
-        : "Use the declared domain locator shape, repo-relative paths, and ordered one-based line numbers.";
-    fail("INVALID_LOCATOR_OVERVIEW",resultField(issue.path),reason);
-  }
+  if (!parsed.success) rejectOverviewShape(parsed.error.issues);
   const {summary,understanding,domains,omitted} = parsed.data;
   const observed = observedRepositoryLocators(db,taskId,epoch,input);
   const refs: Citation[] = [];
