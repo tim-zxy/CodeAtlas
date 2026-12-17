@@ -54,6 +54,46 @@ opencode api --header "x-opencode-directory:$location" GET /api/skill
 
 项目级执行连接由 Node 通过 stdio 启动 `dist/cli.js mcp serve`，并保存准确的仓库和 Profile 路径。只有需要领取或提交的授权连接才应用 `--access host` 和对应的 `CODEATLAS_HOST_EXECUTION=1`。只读使用可在单独的项目接入上设 `--access read`。本机路径、Profile、项目接入配置和模型凭据按内部要求存放。源码只交给获准的内网宿主及模型出口。引用以本地固定 Git 位置回查。
 
+### 建立独立核验连接
+
+同一项目的两个会话可以共用同一个 MCP 客户端。使用作者的客户端领取自己的 Verification 会被产品拦下，即使换了聊天窗口。用两个独立会话做实际写作与核验，并让核验会话使用独立的项目级 MCP 连接。两条连接共享同一个待分析仓库、CodeAtlas 制品和 Profile。已有执行器先结束当前任务，确认没有在途租约后再修改配置。 [OpenCode MCP 服务与连接配置](https://opencode.ai/docs/mcp-servers/)
+
+如果项目只有安装生成的 `opencode.json`，在目标仓库根目录用 PowerShell 7 执行以下命令。它只复制项目中既有的本地 `codeatlas` 启动项，保留原程序、Profile 和宿主执行设置。若安装更新的是 `opencode.jsonc`，或项目另有 `.opencode/opencode.json(c)` 等覆盖项，请用编辑器在实际生效文件的 `mcp.servers` 内把同一个 `codeatlas` 对象复制为 `codeatlas_verify`，保留注释和其他配置。先检查目标别名没有被占用。
+
+```powershell
+$path = Join-Path $PWD.Path 'opencode.json'
+$config = Get-Content -Raw -Encoding utf8 -LiteralPath $path | ConvertFrom-Json -AsHashtable
+$servers = $config.mcp.servers
+$base = $servers.codeatlas
+if ($base.type -ne 'local' -or $base.environment.CODEATLAS_HOST_EXECUTION -ne '1') {
+  throw '请先完成本项目的 CodeAtlas host 安装'
+}
+if ($servers.Contains('codeatlas_verify')) {
+  throw '核验别名已存在，请检查现有配置后继续'
+}
+$servers['codeatlas_verify'] = $base | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable
+$config | ConvertTo-Json -Depth 30 | Set-Content -Encoding utf8NoBOM -LiteralPath $path
+$location = [uri]::EscapeDataString($PWD.Path)
+opencode api --header "x-opencode-directory:$location" GET /api/mcp
+```
+
+检查 `codeatlas` 和 `codeatlas_verify` 均为 `connected`。连接未刷新时，在原仓库目录重新进入 OpenCode 后再检查。作者用顶层 `codeatlas_*` 工具领取和提交 Draft。核验者在一个独立会话中选用获准模型，使用独立别名发现的顶层工具领取对应的 Verification。本机 OpenCode 2.1.4 暴露的名称是 `codeatlas_verify_claim_generation_tasks`、`codeatlas_verify_explore_task_source` 和 `codeatlas_verify_submit_generation_result`，以实际发现的名称为准。核验者只用自己的租约读取同一 Run 的冻结稿、完整章节及固定来源。两边提交时均把 `claimNext` 设为 `false`，避免跨角色自动连领。
+
+> 你负责独立核验。请通过本项目的 `codeatlas_verify` MCP 连接领取 Run <Run ID> 中 <逻辑键> 的 Verification。用收到的任务、租约和 epoch 读取完整冻结稿与固定源码，按实际语义核验契约作判断。仅完成当前核验并在提交后停止。
+
+需要撤销时，先结束或按既有流程正常停止核验会话及其租约，然后从实际项目配置的 `mcp.servers` 删除 `codeatlas_verify` 一项。上述纯 JSON 文件可在项目根目录这样处理。重查项目，确认作者连接还在，核验连接已消失。配置只保存在本地项目，模型凭据继续由现有 OpenCode 配置管理。
+
+```powershell
+$path = Join-Path $PWD.Path 'opencode.json'
+$config = Get-Content -Raw -Encoding utf8 -LiteralPath $path | ConvertFrom-Json -AsHashtable
+if ($config.mcp.servers.Contains('codeatlas_verify')) {
+  $null = $config.mcp.servers.Remove('codeatlas_verify')
+  $config | ConvertTo-Json -Depth 30 | Set-Content -Encoding utf8NoBOM -LiteralPath $path
+}
+$location = [uri]::EscapeDataString($PWD.Path)
+opencode api --header "x-opencode-directory:$location" GET /api/mcp
+```
+
 ## 首次生成和独立核验
 
 先从目标仓库根目录创建带语义 G3 的 Run。下面的设置在创建新 Run 时生效，OpenCode 无需继承这个终端变量。为同一次操作保留原请求 ID。获授权的 OpenCode 会话负责 Overview、写作和核验。已有 Run 沿用它创建时的核验契约。
