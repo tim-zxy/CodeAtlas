@@ -36,6 +36,7 @@ function fixture(t, generateRun = generate, artifacts = ["wiki"]) {
     "export const defaultLimit = 2;", "export const emptyResult = null;",
     "export function take(queue) { return queue.shift() ?? emptyResult; }", "",
   ].join("\n"));
+  save("src/wide.js", [1,2,3].map(n=>`export const item${n} = '${"n".repeat(16000)}';`).join("\n")+"\n");
   save("tests/engine.test.js", [
     "import assert from 'node:assert/strict';",
     "import { take } from '../src/engine.js';",
@@ -135,21 +136,35 @@ test("domain-locators only accepts fully delivered ranges from this Overview lea
   assert.equal(task.claimEpoch, discarded.claimEpoch + 1);
   assert.throws(() => read(discarded, engine.path), /STALE_LEASE/);
   assert.throws(() => send(discarded, prepared), /STALE_LEASE/);
-  function evidenceRejected(payload, field) {
+  function evidenceRejected(payload, field, checkRepair = () => {}) {
     assert.throws(() => send(task, payload), error => {
       const repair = submissionRepairOf(error);
       assert.ok(repair?.field === field || repair?.field.startsWith(field + "."), error.message + " " + JSON.stringify(repair));
       assert.ok(!JSON.stringify(repair).includes("SYNTHETIC_PRIVATE_SENTINEL"));
+      checkRepair(repair);
       return true;
     });
   }
-  evidenceRejected(prepared, "result.understanding.purpose.evidence[0]");
+  evidenceRejected(prepared, "result.understanding.purpose.evidence[0]", repair=>{
+    assert.equal(repair.problems[0].field,"result.understanding.purpose.evidence[0]");
+    assert.match(repair.problems[0].reason,/line 2 through 3/);
+    assert.ok(repair.problems.some(problem=>problem.reason.includes('"README.md" from line 1 through 1')));
+    assert.ok(repair.problems.some(problem=>problem.reason.includes('"tests/engine.test.js" from line 1 through 3')));
+  });
   read(task, engine.path, 1, 1);
   read(task, engine.path, 3, 1);
   read(task, readme.path);
   read(task, queueTest.path, 1, 3);
   read(task, docs.path);
-  evidenceRejected(prepared, "result.understanding.purpose.evidence[0]");
+  db.prepare(`insert into source_references(id,task_id,kind,repository_id,commit_sha,path,locator_json,content_hash,role,observation)
+    select lower(hex(randomblob(16))),task_id,kind,repository_id,commit_sha,path,
+      json_set(locator_json,'$.claimEpoch',?,'$.sourceView','other-view'),content_hash,role,observation
+      from source_references where task_id=? and path=? and json_extract(locator_json,'$.claimEpoch')=?`)
+    .run(task.claimEpoch,task.taskId,engine.path,discarded.claimEpoch);
+  evidenceRejected(prepared, "result.understanding.purpose.evidence[0]", repair=>{
+    assert.equal(repair.problems.length,1);
+    assert.match(repair.problems[0].reason,/line 2 through 2/);
+  });
   read(task, engine.path, 2, 1);
   assert.throws(() => read(task, ".env"), /INVALID_PATH|SOURCE_OUTSIDE_SCOPE/);
   const restricted = structuredClone(prepared);
@@ -160,6 +175,15 @@ test("domain-locators only accepts fully delivered ranges from this Overview lea
   assert.equal(checkpoint(task).epoch, task.claimEpoch);
   assert.equal(countVerified(), 0);
   assert.equal(countPlans(), 0);
+  const clipped = read(task,"src/wide.js",1,3);
+  assert.equal(clipped.end,2);
+  assert.equal(clipped.nextLine,3);
+  prepared.understanding.terms.push({text:"The fixture declares three wide string constants.",evidence:[{path:clipped.path,start:1,end:3}]});
+  evidenceRejected(prepared,"result.understanding.terms[0].evidence[0]",repair=>{
+    assert.equal(repair.problems.length,1);
+    assert.match(repair.problems[0].reason,/"src\/wide\.js" from line 3 through 3/);
+  });
+  read(task,clipped.path,clipped.nextLine,1);
   assert.equal(send(task, prepared).accepted, true);
   assert.equal(countPlans(), 1);
   assert.equal(send(task, prepared).replayed, true);

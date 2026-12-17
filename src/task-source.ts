@@ -220,18 +220,44 @@ export function taskSource(
   }
 }
 
-export function observedRepositoryLocators(db: DatabaseSync, taskId: string, epoch: number, source: Source) {
+type ReadLocator = Pick<Citation, "path" | "start" | "end">;
+
+function repositoryReadWindows(db: DatabaseSync, taskId: string, epoch: number, source: Source) {
   const ranges = db.prepare(`select json_extract(locator_json,'$.start') start, json_extract(locator_json,'$.end') end, content_hash
     from source_references where task_id=? and kind='repository' and role='READ' and observation='observed'
     and repository_id=? and commit_sha=? and path=? and json_extract(locator_json,'$.claimEpoch')=?
     and json_extract(locator_json,'$.sourceView') is ?
     and json_extract(locator_json,'$.end')>=? and json_extract(locator_json,'$.start')<=?
     order by start,end desc`);
+  return ({path,start,end}:ReadLocator) => ranges.iterate(taskId,source.repositoryId,source.commit,path,epoch,source.sourceView ?? null,start,end);
+}
+
+export function missingRepositoryReadRanges(db: DatabaseSync, taskId: string, epoch: number, source: Source) {
+  const windows = repositoryReadWindows(db,taskId,epoch,source);
+  return (locator:ReadLocator, limit:number): ReadLocator[] => {
+    const {path,start,end}=locator;
+    const gaps:ReadLocator[]=[];
+    let next=start;
+    for (const row of windows(locator)) {
+      const first=Number(row.start), last=Number(row.end);
+      if (first>next) gaps.push({path,start:next,end:first-1});
+      if (gaps.length>=limit) return gaps;
+      next=Math.max(next,last+1);
+      if (next>end) return gaps;
+    }
+    if (next<=end) gaps.push({path,start:next,end});
+    return gaps;
+  };
+}
+
+export function observedRepositoryLocators(db: DatabaseSync, taskId: string, epoch: number, source: Source) {
+  const windows = repositoryReadWindows(db,taskId,epoch,source);
   let reopened: {path:string; lines:string[]} | undefined;
-  return ({path, start, end}: Pick<Citation, "path" | "start" | "end">): Citation | undefined => {
+  return (locator: ReadLocator): Citation | undefined => {
+    const {path,start,end}=locator;
     const receipts = [];
     let lastRead = start - 1;
-    for (const row of ranges.iterate(taskId,source.repositoryId,source.commit,path,epoch,source.sourceView ?? null,start,end)) {
+    for (const row of windows(locator)) {
       const first = Number(row.start), last = Number(row.end);
       if (first > lastRead + 1 || lastRead >= end) break;
       if (last <= lastRead) continue;

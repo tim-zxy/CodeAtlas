@@ -5,7 +5,7 @@ import { understandingSchema } from "./knowledge-product.js";
 import { domainSchema, matchesDiscoveryCandidate, opaqueDiscoveryOmissions, omittedSchema } from "./planning.js";
 import { withDiagnostic, withSubmissionRepair, type PublicDiagnosticCode } from "./public-diagnostic.js";
 import { isSourceViewDenial } from "./source.js";
-import { observedRepositoryLocators } from "./task-source.js";
+import { missingRepositoryReadRanges, observedRepositoryLocators } from "./task-source.js";
 import type { Citation } from "./tasks.js";
 import { overviewLocatorSchema } from "./workflow-run.js";
 
@@ -39,6 +39,9 @@ type LocatorInput = Source & { discovery: Parameters<typeof opaqueDiscoveryOmiss
 const claimOnlyFields = new Set([
   "taskId", "leaseId", "runId", "epoch", "claimEpoch", "dependencyResults", "scopeSnapshotId", "leaseClientId", "taskType", "schemaVersion",
 ]);
+const understandingGroups = ["stack","domains","modules","entryPoints","terms","configuration","commands","keyFacts"] as const;
+const maximumOverviewReferences = 128;
+const maximumReadProblems = 12;
 
 function fail(message: string, field: string, reason: string, code: PublicDiagnosticCode = "OUTPUT_INVALID"): never {
   throw withDiagnostic(withSubmissionRepair(Error(message),{field,reason}),code);
@@ -81,11 +84,46 @@ export function normalizeLocatorOverview(db: DatabaseSync, taskId: string, epoch
   const indices = new Map<string,number>();
   const candidates = input.discovery.candidates;
   const locatorKey = ({path,start,end}: Locator) => JSON.stringify([path,start,end]);
+  function readFailure(locator: Locator, field: string): never {
+    const gaps=missingRepositoryReadRanges(db,taskId,epoch,input);
+    const prepared: {locator:Locator;field:string}[]=[{locator,field}];
+    function add(evidence: Locator[] | undefined, field: string) {
+      evidence?.forEach((locator,index)=>prepared.push({locator,field:`${field}.evidence[${index}]`}));
+    }
+    add(understanding.purpose.evidence,"result.understanding.purpose");
+    add(understanding.audience?.evidence,"result.understanding.audience");
+    for (const group of understandingGroups)
+      understanding[group]?.forEach((entry,index)=>add(entry.evidence,`result.understanding.${group}[${index}]`));
+    domains.forEach((domain,index)=>add(domain.evidence,`result.domains[${index}]`));
+    omitted.forEach((entry,index)=>{
+      if (entry.evidence) prepared.push({locator:entry.evidence,field:`result.omitted[${index}].evidence`});
+    });
+    const checked=new Set<string>();
+    const reported=new Set<string>();
+    const problems: {field:string;reason:string}[]=[];
+    for (const entry of prepared) {
+      const key=locatorKey(entry.locator);
+      if (checked.has(key)) continue;
+      if (checked.size===maximumOverviewReferences) break;
+      checked.add(key);
+      for (const gap of gaps(entry.locator,maximumReadProblems)) {
+        const position=locatorKey(gap);
+        if (reported.has(position)) continue;
+        reported.add(position);
+        problems.push({field:entry.field,reason:`Read ${JSON.stringify(gap.path)} from line ${gap.start} through ${gap.end} using this lease. Follow nextLine if the returned range ends sooner.`});
+        if (problems.length===maximumReadProblems) break;
+      }
+      if (problems.length===maximumReadProblems) break;
+    }
+    throw withDiagnostic(withSubmissionRepair(Error("OVERVIEW_SOURCE_NOT_READ"),{
+      field,reason:"Read the complete locator range from the fixed source in this lease.",problems,
+    }),"EVIDENCE_INVALID");
+  }
   function locate(locator: Locator, field: string) {
     const key = locatorKey(locator);
     const index = indices.get(key);
     if (index !== undefined) return index;
-    if (refs.length === 128)
+    if (refs.length === maximumOverviewReferences)
       fail("OVERVIEW_REFERENCE_LIMIT",field,"Use at most 128 distinct source locators.");
     let citation: Citation | undefined;
     try { citation = observed(locator); }
@@ -96,8 +134,7 @@ export function normalizeLocatorOverview(db: DatabaseSync, taskId: string, epoch
         fail(error.message,field,"Use a nonempty source range confirmed by the fixed source read.","EVIDENCE_INVALID");
       throw error;
     }
-    if (!citation)
-      fail("OVERVIEW_SOURCE_NOT_READ",field,"Read the complete locator range from the fixed source in this lease.","EVIDENCE_INVALID");
+    if (!citation) readFailure(locator,field);
     indices.set(key,refs.length);
     return refs.push(citation) - 1;
   }

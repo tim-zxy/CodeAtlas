@@ -38,6 +38,7 @@ node $cli install --agent opencode --scope project --access host
 node $cli integration status --agent opencode --scope project --access host
 opencode --version
 opencode mcp list
+opencode models
 ```
 
 `doctor` 显示 Node、Git、SQLite、WAL、Schema 和当前 Profile。安装写入项目级 `opencode.json`（已有配置时也可能是 `opencode.jsonc`）和本地 Skill 文件。确认 MCP `codeatlas` 已连接，且 `.opencode/skills` 下的 `codeatlas-generate`、`codeatlas-knowledge` 和 `codeatlas-maintain` 各含一份 `SKILL.md`。OpenCode 2.1.4 可用下列命令查看宿主发现的目录和 Skill。首次模型调用前还要确认 OpenCode 会话的工作目录就是目标 Git 仓，以及当前选定的模型符合内网出口要求。 [OpenCode MCP 配置](https://opencode.ai/docs/mcp-servers) · [OpenCode Skills](https://opencode.ai/docs/skills)
@@ -55,17 +56,25 @@ opencode api --header "x-opencode-directory:$location" GET /api/skill
 
 ## 首次生成和独立核验
 
-在目标仓库的 OpenCode 会话中选用获准的日常模型，再发送以下提示词。
-
-> 使用项目中的 codeatlas-generate 和 CodeAtlas MCP，为当前 Git 仓库按已提交的固定版本规划中文 Standard Wiki 和 Cards，使用 markdown-v1。请先完成 Overview 并锁定计划，返回 Run ID、Snapshot ID、计划版本和指纹，等待独立 G1 核验。通过后再在同一 Run 中生成，安排不同会话做独立语义核验，保留修订、出版和可信读取回执。发现阻塞时报告当前关卡与错误。
-
-也可从目标仓库根目录先建 Run，再要求 OpenCode 按返回的 Run ID 领取。CLI 创建 Run 后，获授权的 OpenCode 会话负责 Overview、写作和核验的语义工作。为同一次操作保留原请求 ID。
+先从目标仓库根目录创建带语义 G3 的 Run。下面的设置在创建新 Run 时生效，OpenCode 无需继承这个终端变量。为同一次操作保留原请求 ID。获授权的 OpenCode 会话负责 Overview、写作和核验。已有 Run 沿用它创建时的核验契约。
 
 ```powershell
-node $cli plan . --lang zh-CN --request-id intranet-first-plan --workflow markdown-v1
+$oldReviewMode = $env:CODEATLAS_MARKDOWN_G3_SEMANTIC
+try {
+  $env:CODEATLAS_MARKDOWN_G3_SEMANTIC = '1'
+  node $cli plan . --lang zh-CN --request-id intranet-first-plan --workflow markdown-v1
+} finally {
+  $env:CODEATLAS_MARKDOWN_G3_SEMANTIC = $oldReviewMode
+}
 node $cli run progress '<Run ID>'
 node $cli run plan '<Run ID>'
 ```
+
+在当前项目新开 OpenCode 会话，选择获准的日常模型，并发送以下提示词，把 `<Run ID>` 替换为上一步的回执。保留日常宿主配置和认证。用项目级配置把这个项目绑定到新装的 CLI 和独立 Profile。
+
+> 使用项目中的 codeatlas-generate 和 CodeAtlas MCP，领取已有 Run <Run ID>。按该 Run 固定的 Git 版本完成 Overview 和中文 Standard Wiki、Cards 的规划。在独立 G1 前停下，返回 Run ID、Snapshot ID、计划版本和指纹。只负责规划作者任务，按当前租约实读源码。遇到未读证据，按返回的缺口补读并确认来源支持原断言。遇到无法继续的错误，保留原 Run 并报告当前关卡。
+
+模型如收到同时列出多个证据缺口的 `diagnostic.problems`，由原作者用同一租约补读，检查实际返回的行和证据适用性后再修正。核验者首次领取 Verification 时，按任务返回的 `input.markdownReviewSchema` 和 `resultShape` 核对实际启用的契约。
 
 计划锁定后，独立会话基于同一固定源码执行 G1。核验通过时，在原 Run 上按照 `codeatlas-generate` 所列契约，使用已核验 Run ID、Snapshot ID、版本及指纹构造 `expectedPlan`，通过 OpenCode 的 `control_run` 恢复。作者和验证者分别领取各自任务。发布完成后查看实际出版与可信读取结果。
 
