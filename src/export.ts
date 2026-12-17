@@ -342,7 +342,9 @@ function offlineExport(db: DatabaseSync, scope: string, language: string, stage:
       (zh ? "用 Read 按 Revision 查询这些引用。获授权的仓库会话可按固定提交回查源码。" :
         "Use Read with this Revision to locate these references. An authorized repository session can open the fixed Git blob.")+"\n\n"+
       "- Revision "+code(record.revision)+"\n"+
-      fixed.map(ref=>"- "+code(ref.repositoryId)+" "+code(ref.commitSha)+" "+
+      "- "+(zh ? "仓库" : "Repository")+" "+code(record.repositoryId)+"\n"+
+      "- "+(zh ? "提交" : "Commit")+" "+code(record.commitSha)+"\n\n"+
+      fixed.map((ref,index)=>(index+1)+". "+
         code(ref.path+"#L"+ref.locator.start+"-L"+ref.locator.end)+" · refId "+code(ref.refId)).join("\n")+"\n";
     const markdown=result.markdown+appendix;
     validateOfflineMarkdown(markdown,result.links,doc.anchors);
