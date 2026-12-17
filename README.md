@@ -2,6 +2,8 @@
 
 CodeAtlas 从固定 Git 版本生成带源码引用的 Wiki 和 Cards。CLI、MCP 和 TypeScript SDK 共用本地 SQLite 数据。此分支是开发快照。
 
+从 GitHub 下载指定提交并在 Windows 内网使用 OpenCode 时，参阅[内网试用指南](docs/zh-CN-intranet.md)。
+
 ## 构建与测试
 
 环境为 Windows x64、Node.js **24.15.0**、Git。下面的命令在仓库根目录运行，使用锁文件安装依赖并编译。
