@@ -50,3 +50,32 @@ test("Overview preflight reports bounded structural findings without accepting a
   assert.throws(() => inspectOverview(bound,reordered,good),/candidatesSha256/u);
 
 });
+
+test("Overview diagnostics include understanding ranges alongside discovery coverage", () => {
+  const claim = {
+    runId:"run", taskId:"task", claimEpoch:1, scopeSnapshotId:"snapshot",
+    taskType:"ProjectUnderstanding", input:{repositoryId:"repo",commit:"commit",
+      overviewSchema:"domain-locators-v1",discovery:{candidates:[
+        {directory:"implementation/",repositoryId:"repo"},
+        {directory:"verification/",repositoryId:"repo"},
+      ]}},
+  };
+  const loc = (path,start,end) => ({path,start,end});
+  const result = {
+    overviewSchema:"domain-locators-v1",
+    domains:[{evidence:[{...loc("implementation/entry.txt",1,3),entryPoint:true,coversCandidate:true}]}],
+    omitted:[],
+    understanding:{
+      purpose:{evidence:[loc("implementation/entry.txt",1,251)]},
+      audience:{evidence:[loc("implementation/entry.txt",0,4)]},
+      commands:[{evidence:[loc("implementation/entry.txt",7,6),loc("implementation/entry.txt",1,252)]}],
+    },
+  };
+  const findings=inspectOverview(overviewBinding(claim,result),claim,result).findings;
+  assert.deepEqual(findings,[
+    {code:"INVALID_LOCATOR_COORDINATES",field:"result.understanding.audience.evidence[0].start"},
+    {code:"INVALID_LOCATOR_COORDINATES",field:"result.understanding.commands[0].evidence[0].end"},
+    {code:"INVALID_LOCATOR_COORDINATES",field:"result.understanding.commands[0].evidence[1].end"},
+    {code:"INCOMPLETE_DISCOVERY_COVERAGE",indices:[1]},
+  ]);
+});

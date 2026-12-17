@@ -16,12 +16,47 @@ export function overviewBinding(claim, result) {
     };
 }
 
-function validLocator(value) {
+function locatorIssue(value) {
     if (!value || typeof value.path !== "string" || value.path.length > 1024 ||
-        /^(?:[a-z]:|\/)|[\\\x00-\x1f]/iu.test(value.path)) return false;
-    if (value.path.split("/").some(part => !part || part === "." || part === "..")) return false;
-    return Number.isSafeInteger(value.start) && Number.isSafeInteger(value.end) &&
-        value.start > 0 && value.end >= value.start && value.end - value.start <= 250;
+        /^(?:[a-z]:|\/)|[\\\x00-\x1f]/iu.test(value.path) ||
+        value.path.split("/").some(part => !part || part === "." || part === "..")) return "path";
+    if (!Number.isSafeInteger(value.start) || value.start < 1) return "start";
+    if (!Number.isSafeInteger(value.end) || value.end < value.start ||
+        value.end - value.start > 250) return "end";
+    return undefined;
+}
+
+function validLocator(value) {
+    return locatorIssue(value) === undefined;
+}
+
+const understandingGroups = [
+    "stack","domains","modules","entryPoints","terms","configuration","commands","keyFacts",
+];
+
+function inspectUnderstanding(understanding, findings) {
+    if (!understanding || typeof understanding !== "object") return;
+
+    function inspectClaim(claim, field) {
+        if (!Array.isArray(claim?.evidence)) return;
+        for (const [index, locator] of claim.evidence.entries()) {
+            const coordinate = locatorIssue(locator);
+            if (coordinate !== undefined) findings.push({
+                code:"INVALID_LOCATOR_COORDINATES",
+                field:field + ".evidence[" + index + "]." + coordinate,
+            });
+        }
+    }
+
+    const prefix = "result.understanding.";
+    inspectClaim(understanding.purpose, prefix + "purpose");
+    inspectClaim(understanding.audience, prefix + "audience");
+    for (const group of understandingGroups) {
+        if (!Array.isArray(understanding[group])) continue;
+        for (const [index, claim] of understanding[group].entries()) {
+            inspectClaim(claim, prefix + group + "[" + index + "]");
+        }
+    }
 }
 
 export function inspectOverview(expected, claim, result) {
@@ -58,6 +93,7 @@ export function inspectOverview(expected, claim, result) {
     }
     const candidates = claim.input.discovery.candidates;
     const findings = [];
+    inspectUnderstanding(result.understanding, findings);
     const attemptedCoverage = [];
     const attemptedOmissions = [];
     const coverage = new Set();
