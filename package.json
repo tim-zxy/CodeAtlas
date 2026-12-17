@@ -20,6 +20,8 @@
     "scripts/migrate-profile.ps1",
     "scripts/migrate-schema.ps1",
     "scripts/install-windows.ps1",
+    "scripts/g3-observations.mjs",
+    "docs/g3-observations.md",
     "third-party-licenses",
     "README.md"
   ],
