@@ -79,3 +79,34 @@ test("Overview diagnostics include understanding ranges alongside discovery cove
     {code:"INCOMPLETE_DISCOVERY_COVERAGE",indices:[1]},
   ]);
 });
+
+test("Overview diagnostics locate conflicts between declared confirmed references and omissions", () => {
+  const claim = {
+    runId:"run",taskId:"task",claimEpoch:1,scopeSnapshotId:"snapshot",taskType:"ProjectUnderstanding",
+    input:{repositoryId:"repo",commit:"commit",overviewSchema:"domain-locators-v1",
+      discovery:{candidates:[{directory:"client/"},{directory:"review/"}]}},
+  };
+  const loc=(path,start=1,end=1)=>({path,start,end});
+  const omitted=[{candidate:1,evidence:loc("review/guide.txt")}];
+  const result={
+    overviewSchema:"domain-locators-v1",
+    domains:[{evidence:[{...loc("client/entry.txt"),entryPoint:true,coversCandidate:true}]}],
+    omitted,
+    understanding:{
+      purpose:{evidence:[loc("review/guide.txt")]},
+      modules:[{evidence:[loc("client/entry.txt")]}],
+      entryPoints:[{evidence:[loc("review/guide.txt")]}],
+      keyFacts:[{evidence:[loc("review/guide.txt",3,1)]}],
+    },
+  };
+  const inspect=value=>inspectOverview(overviewBinding(claim,value),claim,value);
+  const actual=inspect(result);
+  assert.deepEqual(actual.findings,[
+    {code:"INVALID_LOCATOR_COORDINATES",field:"result.understanding.keyFacts[0].evidence[0].end"},
+    {code:"CONFIRMED_REFERENCE_OMISSION_CONFLICT",field:"result.omitted[0].candidate",
+      candidate:1,referenceField:"result.understanding.entryPoints[0].evidence[0]"},
+  ]);
+  assert.deepEqual(actual.structurallyAssigned.omissions,[1]);
+  assert.equal(inspect({...result,understanding:{...result.understanding,entryPoints:[]}}).findings.length,1);
+  assert.deepEqual(inspect({...result,understanding:{purpose:result.understanding.purpose}}).findings,[]);
+});

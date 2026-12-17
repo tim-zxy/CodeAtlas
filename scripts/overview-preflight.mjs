@@ -34,17 +34,22 @@ const understandingGroups = [
     "stack","domains","modules","entryPoints","terms","configuration","commands","keyFacts",
 ];
 
-function inspectUnderstanding(understanding, findings) {
-    if (!understanding || typeof understanding !== "object") return;
+const confirmedGroups = new Set(["modules","entryPoints","keyFacts"]);
 
-    function inspectClaim(claim, field) {
+function inspectUnderstanding(understanding, findings) {
+    const declared = [];
+    if (!understanding || typeof understanding !== "object") return declared;
+
+    function inspectClaim(claim, field, confirmed = false) {
         if (!Array.isArray(claim?.evidence)) return;
         for (const [index, locator] of claim.evidence.entries()) {
             const coordinate = locatorIssue(locator);
-            if (coordinate !== undefined) findings.push({
-                code:"INVALID_LOCATOR_COORDINATES",
-                field:field + ".evidence[" + index + "]." + coordinate,
-            });
+            const position = field + ".evidence[" + index + "]";
+            if (coordinate !== undefined) {
+                findings.push({code:"INVALID_LOCATOR_COORDINATES",field:position + "." + coordinate});
+            } else if (confirmed) {
+                declared.push({locator,field:position});
+            }
         }
     }
 
@@ -54,9 +59,10 @@ function inspectUnderstanding(understanding, findings) {
     for (const group of understandingGroups) {
         if (!Array.isArray(understanding[group])) continue;
         for (const [index, claim] of understanding[group].entries()) {
-            inspectClaim(claim, prefix + group + "[" + index + "]");
+            inspectClaim(claim, prefix + group + "[" + index + "]", confirmedGroups.has(group));
         }
     }
+    return declared;
 }
 
 export function inspectOverview(expected, claim, result) {
@@ -93,7 +99,7 @@ export function inspectOverview(expected, claim, result) {
     }
     const candidates = claim.input.discovery.candidates;
     const findings = [];
-    inspectUnderstanding(result.understanding, findings);
+    const declared = inspectUnderstanding(result.understanding, findings);
     const attemptedCoverage = [];
     const attemptedOmissions = [];
     const coverage = new Set();
@@ -132,6 +138,13 @@ export function inspectOverview(expected, claim, result) {
         if (!entry) findings.push({code:"UNVERIFIED_DOMAIN_ENTRY_POINT", domain});
     }
 
+    const declaredCandidates = new Map();
+    for (const entry of declared) {
+        for (const index of matching(entry.locator)) {
+            if (!declaredCandidates.has(index)) declaredCandidates.set(index, entry.field);
+        }
+    }
+
     const omissionRows = result.omitted;
     const frequency = new Map();
     for (const row of omissionRows) frequency.set(row.candidate, (frequency.get(row.candidate) ?? 0) + 1);
@@ -150,6 +163,14 @@ export function inspectOverview(expected, claim, result) {
         if (!validLocator(row.evidence) || !matching(row.evidence).includes(candidate)) {
             findings.push({code:"UNOBSERVED_DISCOVERY_OMISSION", omission, candidate});
             continue;
+        }
+        if (declaredCandidates.has(candidate)) {
+            findings.push({
+                code:"CONFIRMED_REFERENCE_OMISSION_CONFLICT",
+                field:"result.omitted[" + omission + "].candidate",
+                candidate,
+                referenceField:declaredCandidates.get(candidate),
+            });
         }
         omissions.add(candidate);
     }
