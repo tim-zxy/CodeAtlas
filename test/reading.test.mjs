@@ -62,7 +62,7 @@ test('builds semantic paths with stable collisions, safe aliases and visible-onl
 
 test('binds precise links, preserves literal code, and emits a closed HTML link graph', async t=>{
   const root=env(t);
-  const body='# 任务标题\n\n## reading-source-1\n\n条件成立。`src/main.go#L3-L4`、`src/main.go#L3-L4`\n\n' +
+  const body='<a id="任务标题"></a>\n\n# 任务标题\n\n<a id="reading-source-1"></a>\n\n## reading-source-1\n\n条件成立。`src/main.go#L3-L4`、`src/main.go#L3-L4`\n\n' +
     '歧义。`src/main.go#L3`\n\n示例 `src/main.go#L3-L4` 用作字符串。\n\n```txt\n' +
     'src/main.go#L3-L4\n```\n\n[公开地址](https://example.invalid) [关联](./b.md#条件)\n<script>alert(1)</script>\n';
   const docs=[entry('a','任务标题',body,{citations:[ref('narrow',3,4),ref('wide',2,5)]}),entry('b','调用链','# 调用链\n\n## 条件\n')];
@@ -76,6 +76,7 @@ test('binds precise links, preserves literal code, and emits a closed HTML link 
   assert.match(markdown,/示例 `src\/main.go#L3-L4` 用作字符串/);
   assert.match(markdown,/```txt\nsrc\/main.go#L3-L4\n```/);
   const html=readFileSync(join(output,'index.html'),'utf8');
+  assert.doesNotMatch(html,/<h2>任务标题<\/h2>|&lt;a id=&quot;任务标题/);
   const elements=DomUtils.findAll(()=>true,parseDocument(html).children);
   const ids=elements.flatMap(el=>el.attribs.id ? [el.attribs.id] : []);
   assert.equal(new Set(ids).size,ids.length);

@@ -169,7 +169,9 @@ function prepare(doc,zh) {
   const body=dropGeneratedAppendix(doc.raw,doc.item,doc.fixed,zh);
   doc.parsed = offlineMarkdown(body);
   doc.parsed.tokens = doc.parsed.tokens.filter(token => {
-    if (token.type !== 'html') return true;
+    // Marked can treat a standalone empty anchor as a paragraph containing
+    // inline HTML. Match only the exact anchor emitted by the trusted exporter.
+    if (token.type !== 'html' && token.type !== 'paragraph') return true;
     const anchor = /^\s*<a id="([\p{L}\p{N}\p{M}_-]+)"><\/a>\s*$/u.exec(token.raw)?.[1];
     return !anchor || !doc.parsed.anchors.has(anchor);
   });
