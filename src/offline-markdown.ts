@@ -62,11 +62,15 @@ export function offlineMarkdown(markdown: string) {
 
 type Destination = {href?:string;note?:string};
 type Document = ReturnType<typeof offlineMarkdown>;
+type Presentation = {
+  citation?: (token: Tokens.Codespan) => string | undefined;
+  heading?: (token: Tokens.Heading) => {depth: number; text?: string};
+};
 
 // Emit Markdown from parsed tokens. Author HTML is rendered as a literal, and
 // only the exporter can emit an anchor or link destination.
 export function presentOffline(doc: Document, resolve: (href: string, image: boolean) => Destination,
-  unsupported: () => string) {
+  unsupported: () => string, presentation: Presentation = {}) {
   const links: string[] = [];
   function str(tokens: Token[]): string { return tokens.map(inline).join(""); }
   function inline(token: Token): string {
@@ -87,7 +91,7 @@ export function presentOffline(doc: Document, resolve: (href: string, image: boo
       case "text":
         return token.raw.replace(/(?<!\\)\[[^\]\r\n]+\]\[[^\]\r\n]*\]/g, value=>label(value)+" ("+unsupported()+")");
       case "offlineMath": return unsafeWithoutMath(token) ? inlineCode(token.raw)+" ("+unsupported()+")" : token.raw;
-      case "codespan":
+      case "codespan": return presentation.citation?.(token as Tokens.Codespan) ?? token.raw;
       case "escape":
       case "br": return token.raw;
       default: return inlineCode(token.raw)+" ("+unsupported()+")";
@@ -99,8 +103,9 @@ export function presentOffline(doc: Document, resolve: (href: string, image: boo
         case "heading": {
           const heading = token as Tokens.Heading;
           const anchor = doc.headings.get(token);
+          const visible = presentation.heading?.(heading);
           return (anchor ? `<a id="${anchor}"></a>\n\n` : "")+
-            "#".repeat(heading.depth)+" "+str(heading.tokens)+"\n\n";
+            "#".repeat(visible?.depth ?? heading.depth)+" "+(visible?.text ?? str(heading.tokens))+"\n\n";
         }
         case "paragraph": return str((token as Tokens.Paragraph).tokens)+"\n\n";
         case "text": return str((token as Tokens.Text).tokens ?? [token])+"\n";
