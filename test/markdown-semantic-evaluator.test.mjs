@@ -144,6 +144,28 @@ test("semantic approval binds all explicit checks, registered cross-chapter proo
   assert.deepEqual(checked.review.sections.map(section=>section.verdict),["PASS","PASS","PASS"]);
 });
 
+test("approval diagnostics preserve an explicitly reported blocker", t=>{
+  const {deliverAll,observe,evaluate,approve,revise} = fixture(t);
+  deliverAll(); observe(1); observe(5);
+  const nested = structuredClone(approve);
+  nested.checks[flow].warnings = [{...revise.issues[0],evidence:[selectors.flow]}];
+  for (const [mixed,field] of [
+    [{...approve,issues:revise.issues},"result.issues"],
+    [nested,`result.checks.${flow}.warnings[0].severity`],
+  ]) {
+    assert.throws(()=>evaluate(mixed),error=>{
+      assert.equal(error.message,"INVALID_TASK_RESULT");
+      const repair = submissionRepairOf(error);
+      assert.equal(repair.field,field);
+      assert.match(repair.reason,/Keep any independently supported BLOCKER/);
+      assert.match(repair.reason,/decision=revise/);
+      return true;
+    });
+  }
+  assert.equal(evaluate(revise).supported,false);
+  assert.equal(evaluate(approve).supported,true);
+});
+
 test("semantic block candidates are bound to full current receipts and bounded UTF-16 pages",t=>{
   const {draft,page,deliver,deliverAll,observe,evaluate,approve} = fixture(t);
   const complete = page(flow);

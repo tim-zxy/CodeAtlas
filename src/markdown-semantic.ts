@@ -199,13 +199,21 @@ export function evaluateSemanticMarkdown(draft:MarkdownDraft, epoch:number, rece
   const problems = new Problems();
   const parsed = semanticSubmission.safeParse(wire);
   if (!parsed.success) {
+    const approving = wire !== null && typeof wire === "object" && "decision" in wire && wire.decision === "approve";
+    const reviseWithBlocker = "Keep any independently supported BLOCKER. Submit decision=revise with draftHash and issues when a BLOCKER remains.";
     for (const issue of parsed.error.issues) {
       if (issue.code === "unrecognized_keys") {
-        const reason = "Remove fields belonging outside this decision branch.";
-        for (const key of [...issue.keys].sort())
+        for (const key of [...issue.keys].sort()) {
+          const reason = approving && !issue.path.length && key === "issues" ? reviseWithBlocker
+            : "Remove fields belonging outside this decision branch.";
           problems.add("INVALID_TASK_RESULT",repairPath(safeFields.has(key) ? [...issue.path,key] : issue.path),reason);
+        }
       } else {
-        problems.add("INVALID_TASK_RESULT",repairPath(issue.path),"Supply this field in the declared semantic Verification shape.");
+        const severity = approving && issue.path.length === 5 && issue.path[0] === "checks" &&
+          issue.path[2] === "warnings" && issue.path[4] === "severity";
+        const reason = severity ? "Approval checks allow only WARNING severity. " + reviseWithBlocker
+          : "Supply this field in the declared semantic Verification shape.";
+        problems.add("INVALID_TASK_RESULT",repairPath(issue.path),reason);
       }
     }
     problems.finish();
