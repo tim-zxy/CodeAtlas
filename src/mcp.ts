@@ -554,7 +554,9 @@ export async function serve(
       },
       (args) => {
         own(args.taskId, args.leaseId);
-        return reply(taskSource(db, args.taskId, args.leaseId, args.epoch, args.request, args.repositoryId));
+        const draftRead=args.request.action==="draft-sections" || args.request.action==="draft-section";
+        return reply(taskSource(db, args.taskId, args.leaseId, args.epoch, args.request, args.repositoryId,
+          draftRead ? ()=>{own(args.taskId,args.leaseId);} : undefined));
       },
     );
     toolRegister(
