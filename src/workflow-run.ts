@@ -13,7 +13,9 @@ export const semanticRepairBinding = z.strictObject({
   runId: z.uuid(), snapshotId: z.uuid(), version: z.number().int().positive(), fingerprint: hashSchema,
   draftTaskId: z.uuid(), leaseId: z.uuid(), claimEpoch: z.number().int().positive(),
   failureSequence: z.number().int().positive(), expectedRevision: z.uuid().nullable(),
+  review: z.strictObject({taskId:z.uuid(), resultHash:hashSchema, draftResultHash:hashSchema, bodyHash:hashSchema}).optional(),
 });
+export type SemanticRepairBinding = z.infer<typeof semanticRepairBinding>;
 const repairRequest = z.strictObject({
   operation: z.literal(semanticRepairOperation), sourceRun: z.uuid(), parentRequestHash: hashSchema,
   binding: semanticRepairBinding, markdownReviewSchema: z.literal(semanticReviewRunMode),
@@ -94,8 +96,7 @@ export function semanticSuccessorForTarget(db: DatabaseSync, parent: string, dra
   return record.childRunId;
 }
 
-export function semanticReviewForRun(db: DatabaseSync, runId: string) {
-  if(semanticCorrectionRecord(db,runId)) return semanticReviewRunMode;
+export function semanticRepairForRun(db: DatabaseSync, runId: string) {
   const run = db.prepare(`select operation,request_json,request_hash,scope_id,snapshot_id,execution_mode
     from generation_runs where id=?`).get(runId);
   const reverse = repairRegistry(db,repairByChild(runId));
@@ -103,8 +104,6 @@ export function semanticReviewForRun(db: DatabaseSync, runId: string) {
     if (reverse !== undefined) throw Error("REQUEST_IDENTITY_UNVERIFIABLE");
     return;
   }
-  if (run.operation === "generate" && reverse === undefined)
-    return authenticatedGenerate(run as {request_json:unknown,request_hash:unknown});
   if (run.operation !== "update" && reverse === undefined) return;
 
   const encoded = String(run.request_json);
@@ -126,7 +125,13 @@ export function semanticReviewForRun(db: DatabaseSync, runId: string) {
       authenticatedGenerate(parent as {request_json:unknown,request_hash:unknown}) !== semanticReviewRunMode)
     throw Error("REQUEST_IDENTITY_UNVERIFIABLE");
   verifySuccessorTask(db,record,request.binding.expectedRevision);
-  return semanticReviewRunMode;
+  return request.binding;
+}
+
+export function semanticReviewForRun(db: DatabaseSync, runId: string) {
+  if(semanticCorrectionRecord(db,runId) || semanticRepairForRun(db,runId)) return semanticReviewRunMode;
+  const run=db.prepare("select operation,request_json,request_hash from generation_runs where id=?").get(runId);
+  if (run?.operation === "generate") return authenticatedGenerate(run as {request_json:unknown,request_hash:unknown});
 }
 
 const workflowKey = (runId: string) => "workflow/run/" + runId;

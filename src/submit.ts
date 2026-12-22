@@ -42,6 +42,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { workflowLanguage, semanticReviewForRun } from "./workflow-run.js";
 import { correctionDraftBase, currentSemanticCorrection } from "./semantic-correction.js";
+import { terminalRepairDraft } from "./terminal-semantic-repair.js";
 import { checkGateHead, checkRetirementReads, currentAction, currentRevision, gateNode, keepHead, relationWitness, retirementVerdict, retireHead,
   workflowActions, workflowBinding, writeAction, type ActionBinding } from "./workflow-actions.js";
 import { keepDependencyDigest } from "./workflow-dependencies.js";
@@ -226,15 +227,25 @@ function submitResult(
     const markdownAuthor = candidate?.task_type === "Draft" && isMarkdownWorkflow(pinnedInput);
     if (markdownAuthor) {
       markdownBase = candidate.output_json === null ? null : String(candidate.output_json);
-      const correction=correctionDraftBase(db,String(candidate.run_id),taskId);
+      const terminal=terminalRepairDraft(db,String(candidate.run_id),taskId);
+      if (terminal) {
+        const edits=(wireResult as {edits?:unknown[]} | null)?.edits;
+        if (!Array.isArray(edits) || edits.some(edit=>!terminal.blockers.has((edit as {sectionId?:string}|null)?.sectionId??"")))
+          throw Error("SEMANTIC_REPAIR_SECTION_NOT_ALLOWED");
+      }
+      const correction=terminal?.draft??correctionDraftBase(db,String(candidate.run_id),taskId);
       correctionBodyHash=correction?.markdownV1.draftHash;
       const previous = correction ?? (markdownBase ? JSON.parse(markdownBase) as MarkdownDraft : undefined);
-      result = prepareMarkdownDraft(db,pinnedInput,wireResult,previous,observedSources(db,taskId,epoch,pinnedInput),
+      const prepared = prepareMarkdownDraft(db,pinnedInput,wireResult,previous,observedSources(db,taskId,epoch,pinnedInput),
         String(candidate.client_id),markdown=>{
           const linked = normalizeDraftLinks(db,taskId,{markdown}).markdown!;
           return pinnedInput.expected && candidate.item_id
             ? mergeSectionOverlays(db,String(candidate.item_id),String(candidate.language),linked) : linked;
         });
+      if (terminal && terminal.draft.markdownV1.sections.some((section,index)=>
+        !terminal.blockers.has(section.id) && prepared.markdownV1.sections[index]?.hash!==section.hash))
+        throw Error("SEMANTIC_REPAIR_SECTION_NOT_ALLOWED");
+      result = prepared;
     }
     const hasOverviewMarker = wireResult && typeof wireResult === "object" && Object.hasOwn(wireResult, "overviewSchema");
     locatorOverview = markdownOverview && pinnedInput.overviewSchema === overviewLocatorSchema;
@@ -483,7 +494,7 @@ function submitResult(
     if (markdownMode && task.task_type === "Draft" && (!result.markdownV1 || task.output_json !== markdownBase))
       throw Error("DRAFT_CHANGED");
     if(markdownMode && task.task_type==="Draft" && correctionBodyHash &&
-       correctionDraftBase(db,String(task.run_id),taskId)?.markdownV1.draftHash!==correctionBodyHash)
+       (terminalRepairDraft(db,String(task.run_id),taskId)?.draft??correctionDraftBase(db,String(task.run_id),taskId))?.markdownV1.draftHash!==correctionBodyHash)
       throw Error("DRAFT_CHANGED");
     const workflowRunLanguage = workflowLanguage(db,String(task.run_id));
     if (workflowRunLanguage && workflowRunLanguage !== task.language) throw Error("INVALID_WORKFLOW_RUN");
@@ -1507,7 +1518,9 @@ function submitResult(
           "select attempt_count,input_json,output_json from run_tasks where id=? and run_id=?",
         )
         .get(input.draftTask, task.run_id)!;
-      if (Number(draft.attempt_count) < 3) {
+      const terminal=terminalRepairDraft(db,String(task.run_id),String(input.draftTask));
+      if (Number(draft.attempt_count) < 3 && (!terminal || markdownReview?.review.sections.every(section=>
+          section.verdict!=="BLOCKER" || terminal.blockers.has(section.id)))) {
         const updated = {
           ...JSON.parse(String(draft.input_json)),
           repair: result.reason,

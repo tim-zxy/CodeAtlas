@@ -13,6 +13,7 @@ import { staleLease, type Citation } from "./tasks.js";
 import { recordedDiagnostic, withDiagnostic } from "./public-diagnostic.js";
 import { correctionDraftBase } from "./semantic-correction.js";
 import { ordinaryRepairSource } from "./ordinary-repair-source.js";
+import { terminalRepairDraft } from "./terminal-semantic-repair.js";
 import { isMarkdownWorkflow, markdownDirectory, markdownDraftForReview, markdownSectionPage, observedMarkdownPage,
   semanticMarkdownReviewSchemaId, sectionRefsMarkdownReviewSchemaId } from "./markdown-production.js";
 
@@ -54,14 +55,18 @@ export function taskSource(
     if(row.task_type==="Draft") return transaction(db,()=>{
       checkOwner?.();
       activeLease();
-      const correction=correctionDraftBase(db,String(row.run_id),taskId);
+      const terminal=terminalRepairDraft(db,String(row.run_id),taskId);
+      const correction=terminal?.draft??correctionDraftBase(db,String(row.run_id),taskId);
       const draft=correction ?? (checkOwner ? ordinaryRepairSource(db,String(row.run_id),taskId) : undefined);
       if(!draft) throw Error("SOURCE_OUTSIDE_SCOPE");
       checkTaskSources(db,String(row.scope_id),preflightFixedInputs(db,String(row.scope_id),String(row.snapshot_id),String(row.operation),false,String(row.run_id)),input);
       if(request.draftHash && request.draftHash!==draft.markdownV1.draftHash) throw Error("DRAFT_CHANGED");
-      if(!correction && request.action==="draft-section" && !draft.markdownV1.sections.some(section=>section.id===request.sectionId))
+      if(request.action==="draft-section" && (terminal && !terminal.blockers.has(request.sectionId) ||
+          !correction && !draft.markdownV1.sections.some(section=>section.id===request.sectionId)))
         throw Error("SOURCE_OUTSIDE_SCOPE");
-      return request.action==="draft-sections" ? markdownDirectory(draft,input,request.offset,request.limit)
+      const directory = terminal ? {...draft,markdownV1:{...draft.markdownV1,
+        sections:draft.markdownV1.sections.filter(section=>terminal.blockers.has(section.id))}} : draft;
+      return request.action==="draft-sections" ? markdownDirectory(directory,input,request.offset,request.limit)
         : markdownSectionPage(draft,request.draftHash,request.sectionId,request.offset??0,request.limit??4800,request.numbered);
     });
     if (row.task_type !== "Verification" || !isMarkdownWorkflow(input)) throw Error("SOURCE_OUTSIDE_SCOPE");

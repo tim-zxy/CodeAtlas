@@ -26,6 +26,7 @@ import { dirname } from "node:path";
 import { copyDiagnostic, recordedDiagnostic, withDiagnostic } from "./public-diagnostic.js";
 import { overviewLocatorSchema, workflowLanguage } from "./workflow-run.js";
 import { correctionDraftBase, protectedSemanticRevision } from "./semantic-correction.js";
+import { terminalRepairDraft } from "./terminal-semantic-repair.js";
 import { closeRelatedReview, consumeRelatedReview, refreshedReviewInstruction, refreshedReviewPeers } from "./related-review-recovery.js";
 
 export function staleLease(expiresAt?: unknown, now?: number, context?: {runId?: unknown; taskId?: unknown}) {
@@ -217,7 +218,8 @@ export function claim(
     const task = db.prepare("select * from run_tasks where id=?").get(ready.id)!;
     const input = JSON.parse(String(task.input_json));
     const markdownMode = isMarkdownWorkflow(input);
-    const correctionBase = task.task_type==="Draft" ? correctionDraftBase(db,runId,String(task.id)) : undefined;
+    const terminalRepair = task.task_type==="Draft" ? terminalRepairDraft(db,runId,String(task.id)) : undefined;
+    const correctionBase = task.task_type==="Draft" ? terminalRepair?.draft ?? correctionDraftBase(db,runId,String(task.id)) : undefined;
     if (task.task_type==="Draft" && !markdownMode && input.expected &&
         protectedSemanticRevision(db,String(run.scope_id),String(input.expected)))
       throw Error("SEMANTIC_CORRECTION_NOT_AUTHORIZED");
@@ -334,7 +336,7 @@ export function claim(
     if(correctionBase) {
       input.markdownRepair = {baseDraftHash:correctionBase.markdownV1.draftHash,sections:[],pagedSource:true};
     }
-    if (task.task_type === "Draft" && input.repair && markdownMode && task.output_json) {
+    if (!terminalRepair && task.task_type === "Draft" && input.repair && markdownMode && task.output_json) {
       const draft = JSON.parse(String(task.output_json)) as MarkdownDraft;
       const affected = new Set<string>(input.markdownCheckpoint?.review.sections
         .filter((section:{id:string;verdict:string}) => section.verdict === "BLOCKER").map((section:{id:string}) => section.id) ?? []);
@@ -612,7 +614,10 @@ export function claim(
         const full = input.kind === "knowledge_card" ? {...wikiShape,cardCategory} : wikiShape;
         shape = input.markdownRepair ? {oneOf:[full,markdownRepairShape]} : full;
         instructions.push("Write the finished Markdown, grounded in fixed repository reads. Attach exact path#Lstart-Lend or [[sourceId:range]] to material mechanisms and decisions. No parallel Facts, citation quotes, or paragraph mappings. Cards use fixed Git evidence only. Explain key alternatives, failure paths and boundaries with realistic engineering examples.");
-        if (input.markdownRepair) instructions.push("Apply the requested repair using exact existing section IDs and base draft SHA-256 where local. If the affected sections cannot be repaired safely without changing structure, return the full corrected Markdown.");
+        if (terminalRepair) {
+          shape = markdownRepairShape;
+          instructions.push("Read the allowed frozen sections. Submit only complete replacements for those sections using the exact section IDs and base draft SHA-256.");
+        } else if (input.markdownRepair) instructions.push("Apply the requested repair using exact existing section IDs and base draft SHA-256 where local. If the affected sections cannot be repaired safely without changing structure, return the full corrected Markdown.");
       }
       if (task.task_type === "Verification") {
         const sectionRefs = input.markdownReviewSchema === sectionRefsMarkdownReviewSchemaId;

@@ -1,8 +1,9 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -1350,6 +1351,235 @@ test("semantic G3 selection is fixed at Run creation and survives repair under t
     } finally { sdk.close(); }
   } finally { setup(previous); }
 });
+
+for (const [scenario, outcome] of [
+  ["semantic", "keeps one successor and publishes after independent approval"],
+  ["ordinary", "prevents a second successor after ordinary repair"],
+  ["concurrent", "creates only one successor under competing CLI requests"],
+  ["omission", "repairs a planned omission and stops on a new blocker outside its scope"],
+]) {
+  test(`terminal semantic Card blocker ${outcome}`, async t => {
+    const { repairSemanticSuccessor } = await import("../dist/repair.js");
+    const { semanticReviewForRun } = await import("../dist/workflow-run.js");
+    const { inspectGlobalQuality } = await import("../dist/global-quality.js");
+    const mode = "markdown-review-semantic-v1";
+    const envKey = "CODEATLAS_MARKDOWN_G3_SEMANTIC";
+    const saved = process.env[envKey];
+    let state;
+    try {
+      process.env[envKey] = "1";
+      state = fixture(t);
+    } finally {
+      if (saved === undefined) delete process.env[envKey];
+      else process.env[envKey] = saved;
+    }
+
+    const { db, run, take, send, read } = state;
+    const taskBinding = task => [task.taskId, task.leaseId, task.claimEpoch];
+    const readFor = (task, request) => taskSource(db, ...taskBinding(task), request);
+    const sendFor = (task, result) => submit(db, ...taskBinding(task), result);
+    const omission = scenario === "omission";
+    const opening = omission ? "This chapter describes connection pooling." : "The pool never reuses an available connection.";
+    const falseLimit = "The idle limit is twenty connections.";
+    const correctedBody = omission ? wikiBody.replace(limitClaim, falseLimit) : wikiBody;
+    const oldBody = correctedBody.replace(mainClaim, opening);
+    const cardKey = "choose-pool";
+
+    function approve(reviewer, card) {
+      assert.equal(reviewer.input.markdownReviewSchema, mode);
+      const document = directories(readFor, reviewer);
+      const chapters = document.sections.map(chapter => chapter.id);
+      const refs = document.sections.map(section => ({
+        chapter: section.id, ordinal: readSection(readFor, reviewer, document, section)[0].ordinal,
+      }));
+      for (const start of [1, 205]) readFor(reviewer, { action: "read", path: "src/pool.js", start, limit: 1 });
+      return {
+        draftHash: document.draftHash, decision: "approve",
+        checks: Object.fromEntries(chapters.map(chapter => [chapter, { judgement: "The pinned source supports this chapter." }])),
+        coverage: Object.fromEntries(document.requirements.map(requirement => [
+          requirement.id, { chapters, evidence: refs, judgement: "The source supports reuse and the idle limit." },
+        ])),
+        facts: [
+          { id: "reuse", target: { chapter: chapters[0], excerpt: mainClaim }, evidence: [refs[0]] },
+          { id: "limit", target: { chapter: chapters[1], excerpt: limitClaim }, evidence: [refs[1]] },
+        ],
+        ...(card ? { card: { summary: "reuse", constraints: ["limit"], guidance: ["reuse"] } } : {}),
+      };
+    }
+
+    for (const key of ["pool", "policy"]) {
+      assert.equal(send(take("wiki-author", key), { markdown: wikiBody }).accepted, true);
+      const reviewer = take("wiki-verifier", key);
+      assert.equal(send(reviewer, approve(reviewer, false)).accepted, true);
+    }
+    for (let epoch = 1; epoch < 3; epoch++) {
+      const stopped = take("original-card-author", cardKey);
+      assert.equal(stopped.claimEpoch, epoch);
+      assert.equal(stop(db, stopped).state, "QUEUED");
+    }
+    const original = take("original-card-author", cardKey);
+    assert.equal(original.claimEpoch, 3);
+    assert.equal(send(original, { markdown: oldBody, cardCategory: "decision" }).accepted, true);
+    const reviewer = take("card-verifier", cardKey);
+    assert.equal(reviewer.input.markdownReviewSchema, mode);
+    const directory = directories(read, reviewer);
+    for (const chapter of directory.sections) readSection(read, reviewer, directory, chapter);
+    const [blockedChapter, untouchedChapter] = directory.sections;
+    const observed = read(reviewer, { action: "read", path: "src/pool.js", start: 1, limit: 1 });
+    const target = omission
+      ? { chapter: blockedChapter.id, requirement: directory.requirements[0].id }
+      : { chapter: blockedChapter.id, excerpt: opening };
+    const revise = {
+      draftHash: directory.draftHash, decision: "revise",
+      issues: [{
+        target, severity: "BLOCKER",
+        evidence: [{ sourceId: observed.sourceId }], why: "The pinned source enables reuse.",
+        repair: "State when the pool reuses an available connection.",
+      }],
+    };
+    assert.equal(send(reviewer, revise).accepted, true);
+    assert.equal(runState(db, run).state, "PARTIAL");
+    assert.equal(publishedCount(db), 2);
+    const task = db.prepare("select * from run_tasks where id=?");
+    const failure = db.prepare(`select sequence from run_events where run_id=? and task_id=?
+      and event_type='task.failed' order by sequence desc limit 1`).get(run.runId, reviewer.taskId);
+    const plan = lockedPlan(db, run.runId);
+    const binding = {
+      runId: run.runId, snapshotId: plan.snapshotId, version: plan.version, fingerprint: plan.fingerprint,
+      draftTaskId: original.taskId, leaseId: reviewer.leaseId, claimEpoch: reviewer.claimEpoch,
+      failureSequence: failure.sequence, expectedRevision: null,
+      review: {
+        taskId: reviewer.taskId, resultHash: task.get(reviewer.taskId).result_hash,
+        draftResultHash: task.get(original.taskId).result_hash, bodyHash: directory.draftHash,
+      },
+    };
+    assert.equal(task.get(original.taskId).state, "SUCCEEDED");
+    assert.equal(task.get(reviewer.taskId).state, "FAILED");
+    const parent = [task.get(original.taskId), task.get(reviewer.taskId)];
+    if (omission) {
+      const { statement, startLine, endLine } = JSON.parse(parent[1].output_json).sections[0].findings[0];
+      assert.equal(statement, `Missing planned requirement: ${directory.requirements[0].question}`);
+      assert.deepEqual([startLine, endLine], [1, 1]);
+      assert.ok(!oldBody.includes(statement));
+    }
+    const semanticRepair = (requestId, witness = binding) => repairSemanticSuccessor(db, run.runId, requestId, witness);
+
+    if (scenario === "concurrent") {
+      const file = join(state.base, "terminal-card-binding.json");
+      writeFileSync(file, JSON.stringify(binding));
+      const execute = promisify(execFile);
+      const cli = (...args) => execute(process.execPath, ["dist/cli.js", "--home", state.base, "run", ...args], { encoding: "utf8" });
+      const results = await Promise.allSettled([
+        cli("repair-semantic", run.runId, "racing-semantic", file),
+        cli("repair", run.runId, "racing-ordinary"),
+      ]);
+      const receipts = results.filter(result => result.status === "fulfilled");
+      assert.equal(receipts.length, 1, JSON.stringify(results));
+      assert.equal(JSON.parse(receipts[0].value.stdout).units, 1);
+      const count = db.prepare(`select count(*) n from generation_runs where json_extract(request_json,'$.sourceRun')=?`);
+      assert.equal(count.get(run.runId).n, 1);
+      assert.throws(() => semanticRepair("semantic-after-race"));
+      if (results[0].status === "fulfilled") assert.throws(() => repairFailed(db, run.runId, "ordinary-after-race"));
+      assert.equal(count.get(run.runId).n, 1);
+      assert.deepEqual([task.get(original.taskId), task.get(reviewer.taskId)], parent);
+      return;
+    }
+
+    if (scenario === "ordinary") {
+      const child = repairFailed(db, run.runId, "ordinary-first");
+      assert.equal(child.units, 1);
+      assert.equal(repairFailed(db, run.runId, "ordinary-first").runId, child.runId);
+      assert.throws(() => semanticRepair("semantic-after-ordinary"));
+      assert.deepEqual([task.get(original.taskId), task.get(reviewer.taskId)], parent);
+      assert.equal(publishedCount(db), 2);
+      return;
+    }
+
+    for (const field of ["resultHash", "draftResultHash", "bodyHash"]) {
+      assert.throws(() => semanticRepair("bad-witness", {
+        ...binding, review: { ...binding.review, [field]: "0".repeat(64) },
+      }));
+    }
+    assert.throws(() => semanticRepair("wrong-failure", { ...binding, failureSequence: failure.sequence + 1 }));
+    assert.throws(() => semanticRepair("wrong-lease", { ...binding, leaseId: original.leaseId }));
+    const child = semanticRepair("semantic-first");
+    assert.equal(child.units, 1);
+    assert.equal(semanticRepair("semantic-first").runId, child.runId);
+    assert.throws(() => semanticRepair("duplicate-semantic"));
+    assert.throws(() => repairFailed(db, run.runId, "ordinary-after-semantic"));
+    assert.equal(semanticReviewForRun(db, child.runId), mode);
+    assert.deepEqual(db.prepare("select logical_key from plan_items where run_id=?").all(child.runId)
+      .map(row => row.logical_key), [cardKey]);
+
+    await withFixtureMcp(state, "successor-card-author", async call => {
+      const claimed = await call("claim_generation_tasks", { runId: child.runId, logicalKey: cardKey });
+      assert.ok(!claimed.error, JSON.stringify(claimed.body));
+      const lease = claimed.body;
+      const task = { taskId: lease.taskId, leaseId: lease.leaseId, epoch: lease.claimEpoch };
+      const readChild = request => call("explore_task_source", { ...task, request });
+      const sendChild = result => call("submit_generation_result", { ...task, result });
+      const pageRequest = section => ({
+        action: "draft-section", draftHash: directory.draftHash, sectionId: section.id, offset: 0, limit: 4000,
+      });
+      const blocked = await readChild(pageRequest(blockedChapter));
+      assert.ok(!blocked.error, JSON.stringify(blocked.body));
+      assert.ok(JSON.stringify(blocked.body).includes(opening));
+      assert.equal((await readChild(pageRequest(untouchedChapter))).error, true);
+      assert.equal((await sendChild({ markdown: wikiBody, cardCategory: "decision" })).error, true);
+      const frozen = JSON.parse(parent[0].output_json);
+      const [before, other] = frozen.markdownV1.sections;
+      const replace = (section, text) => ({ sectionId: section.id, beforeHash: section.hash, markdown: text });
+      const wrongSection = replace(other, frozen.markdown.slice(other.from, other.end));
+      assert.equal((await sendChild({ baseDraftHash: directory.draftHash, edits: [wrongSection] })).error, true);
+      assert.ok(!(await readChild({ action: "read", path: "src/pool.js", start: 1, limit: 1 })).error);
+      const correctedSection = frozen.markdown.slice(before.from, before.end).replace(opening, mainClaim);
+      const result = await sendChild({ baseDraftHash: directory.draftHash, edits: [replace(before, correctedSection)] });
+      assert.ok(!result.error, JSON.stringify(result.body));
+      assert.equal(result.body.accepted, true);
+      const revised = JSON.parse(db.prepare("select output_json from run_tasks where id=?").get(lease.taskId).output_json);
+      assert.equal(revised.markdown, correctedBody);
+      assert.equal(revised.markdownV1.sections[1].hash, other.hash);
+      assert.ok(revised.markdownV1.authors.includes("original-card-author"));
+    });
+
+    assert.equal(publishedCount(db), 2);
+    assert.equal(claim(db, child.runId, "original-card-author", 1, cardKey).waitReason, "NO_READY_TASK");
+    const newReview = claim(db, child.runId, "independent-child-reviewer", 1, cardKey);
+    if (omission) {
+      assert.equal(newReview.input.markdownReviewSchema, mode);
+      const reviewed = directories(readFor, newReview);
+      for (const chapter of reviewed.sections) readSection(readFor, newReview, reviewed, chapter);
+      assert.equal(reviewed.sections[1].id, untouchedChapter.id);
+      const limit = readFor(newReview, { action: "read", path: "src/pool.js", start: 205, limit: 1 });
+      assert.equal(sendFor(newReview, {
+        draftHash: reviewed.draftHash, decision: "revise",
+        issues: [{
+          target: { chapter: untouchedChapter.id, excerpt: falseLimit }, severity: "BLOCKER",
+          evidence: [{ sourceId: limit.sourceId }], why: "The pinned limit is two.",
+          repair: "Correct the idle limit in this separate chapter.",
+        }],
+      }).accepted, true);
+      assert.equal(task.get(newReview.taskId).state, "FAILED");
+      const childDraft = db.prepare("select state,attempt_count from run_tasks where run_id=? and task_type='Draft'").get(child.runId);
+      assert.equal(childDraft.state, "SUCCEEDED");
+      assert.equal(childDraft.attempt_count, 1);
+      assert.equal(runState(db, child).state, "PARTIAL");
+      assert.equal(publishedCount(db), 2);
+      assert.deepEqual([task.get(original.taskId), task.get(reviewer.taskId)], parent);
+      assert.equal(semanticRepair("semantic-first").runId, child.runId);
+      return;
+    }
+    const approval = approve(newReview, true);
+    assert.throws(() => sendFor(newReview, { ...approval, draftHash: directory.draftHash }), /DRAFT_CHANGED/);
+    assert.equal(publishedCount(db), 2);
+    assert.equal(sendFor(newReview, approval).accepted, true);
+    assert.equal(publishedCount(db), 3);
+    assert.equal(db.prepare("select count(*) n from knowledge_revisions where run_id=?").get(child.runId).n, 1);
+    assert.equal(inspectGlobalQuality(db, run.runId).passEligible, false);
+    assert.deepEqual([task.get(original.taskId), task.get(reviewer.taskId)], parent);
+    assert.equal(semanticRepair("semantic-first").runId, child.runId);
+  });
+}
 
 test("local semantic successor preserves a running parent and independently publishes at most once", async t => {
   const { repairSemanticSuccessor } = await import("../dist/repair.js");

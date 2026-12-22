@@ -425,7 +425,7 @@ export function markdownReusableSections(draft: MarkdownDraft, input: Source & P
   return checkpoint.review.sections.filter(review => !affected.has(review.id) && review.verdict === "PASS").map(review => review.id);
 }
 
-function observedCitation(db: DatabaseSync, taskId: string, epoch: number, ref: RegisteredRef, input: Source) {
+export function observedCitation(db: DatabaseSync, taskId: string, epoch: number, ref: RegisteredRef, input: Source) {
   const source = sourceFor(input);
   const rows = db.prepare(`select locator_json from source_references where task_id=? and repository_id=?
     and commit_sha=? and path=? and role='READ' and observation='observed' and json_extract(locator_json,'$.claimEpoch')=?`)

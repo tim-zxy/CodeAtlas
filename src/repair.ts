@@ -12,6 +12,7 @@ import type { Citation } from "./tasks.js";
 import { pageRequirements } from "./planning.js";
 import { withDiagnostic } from "./public-diagnostic.js";
 import {checkPlanBinding} from "./plan-amendment.js";
+import {terminalReviewWitness} from "./terminal-semantic-repair.js";
 import {markWorkflowRun, registerSemanticSuccessor, semanticRepairBinding, semanticRepairOperation,
   semanticReviewForRun, semanticReviewRunMode, semanticSuccessorForTarget, workflowLanguage} from "./workflow-run.js";
 
@@ -136,7 +137,8 @@ export function repairFailed(
       }
     }
     const failed = units.flatMap(unit=>{
-      if (unit.draftState === "FAILED" && semanticSuccessorForTarget(db,sourceRun,String(unit.draftTaskId))) return [];
+      if ((unit.draftState === "FAILED" || unit.reviewState === "FAILED") &&
+          semanticSuccessorForTarget(db,sourceRun,String(unit.draftTaskId))) return [];
       if (unit.hasPublication && unit.publicationGroup && groupFailures.has(groupKey(unit)))
         throw Error("PUBLICATION_GROUP_ALREADY_LOCKED");
       if (unit.hasPublication) return [];
@@ -278,7 +280,8 @@ export function repairSemanticSuccessor(db: DatabaseSync, sourceRun: string, req
       join knowledge_items k on k.id=d.item_id and k.scope_id=?
       where d.id=? and d.run_id=? and d.task_type='Draft' and d.language=?`)
       .get(parent.scope_id,binding.draftTaskId,sourceRun,language);
-    if (!draft || draft.state!=="FAILED" || draft.output_json!==null || draft.result_hash!==null ||
+    if (!draft || (binding.review ? draft.state!=="SUCCEEDED" :
+        draft.state!=="FAILED" || draft.output_json!==null || draft.result_hash!==null) ||
         draft.status!=="active" || !["wiki_page","knowledge_card"].includes(String(draft.itemKind)) ||
         draft.kind!==(draft.itemKind==="wiki_page"?"page":"card") ||
         !plan.items.some(item=>item.key===draft.logical_key))
@@ -291,24 +294,28 @@ export function repairSemanticSuccessor(db: DatabaseSync, sourceRun: string, req
         input.key!==draft.logical_key || input.kind!==draft.itemKind ||
         !Object.hasOwn(input,"expected") || input.expected!==binding.expectedRevision)
       throw Error("SEMANTIC_REPAIR_DRAFT_INELIGIBLE");
-    if (db.prepare(`select 1 from run_tasks where run_id=? and task_type='Verification' and item_id=? and language=?
-      union all select 1 from knowledge_revisions where run_id=? and item_id=? and language=?`)
-      .get(sourceRun,draft.item_id,language,sourceRun,draft.item_id,language))
+    if (db.prepare(`select 1 from knowledge_revisions where run_id=? and item_id=? and language=?`)
+      .get(sourceRun,draft.item_id,language))
       throw Error("SEMANTIC_REPAIR_DRAFT_INELIGIBLE");
-    const failure = JSON.parse(String(draft.error_json??"null"));
-    const lease = db.prepare(`select id,claim_epoch,state from scheduler_leases where task_id=? and resource_type='agent_task'
-      order by claim_epoch desc limit 1`).get(draft.id);
-    const eventRow = db.prepare(`select sequence,payload_json from run_events
-      where run_id=? and task_id=? and node_id=? and event_type='task.failed' order by sequence desc limit 1`)
-      .get(sourceRun,draft.id,draft.plan_item_id);
-    const eventFailure = eventRow && JSON.parse(String(eventRow.payload_json));
-    if (!failure || failure.code!=="DRAFT_ATTEMPTS_EXHAUSTED" || failure.stopReason!=="HOST_STOPPED" ||
-        failure.leaseId!==binding.leaseId || failure.claimEpoch!==binding.claimEpoch ||
-        failure.attempts!==draft.attempt_count || draft.claim_epoch!==binding.claimEpoch ||
-        lease?.id!==binding.leaseId || lease?.claim_epoch!==binding.claimEpoch || lease?.state!=="RELEASED" ||
-        eventRow?.sequence!==binding.failureSequence ||
-        ["code","stopReason","leaseId","claimEpoch","attempts"].some(key=>eventFailure?.[key]!==failure[key]))
-      throw Error("SEMANTIC_REPAIR_STOP_UNPROVEN");
+    const review = binding.review && terminalReviewWitness(db,binding);
+    if (!review) {
+      if (db.prepare(`select 1 from run_tasks where run_id=? and task_type='Verification' and item_id=? and language=?`)
+        .get(sourceRun,draft.item_id,language)) throw Error("SEMANTIC_REPAIR_DRAFT_INELIGIBLE");
+      const failure = JSON.parse(String(draft.error_json??"null"));
+      const lease = db.prepare(`select id,claim_epoch,state from scheduler_leases where task_id=? and resource_type='agent_task'
+        order by claim_epoch desc limit 1`).get(draft.id);
+      const eventRow = db.prepare(`select sequence,payload_json from run_events
+        where run_id=? and task_id=? and node_id=? and event_type='task.failed' order by sequence desc limit 1`)
+        .get(sourceRun,draft.id,draft.plan_item_id);
+      const eventFailure = eventRow && JSON.parse(String(eventRow.payload_json));
+      if (!failure || failure.code!=="DRAFT_ATTEMPTS_EXHAUSTED" || failure.stopReason!=="HOST_STOPPED" ||
+          failure.leaseId!==binding.leaseId || failure.claimEpoch!==binding.claimEpoch ||
+          failure.attempts!==draft.attempt_count || draft.claim_epoch!==binding.claimEpoch ||
+          lease?.id!==binding.leaseId || lease?.claim_epoch!==binding.claimEpoch || lease?.state!=="RELEASED" ||
+          eventRow?.sequence!==binding.failureSequence ||
+          ["code","stopReason","leaseId","claimEpoch","attempts"].some(key=>eventFailure?.[key]!==failure[key]))
+        throw Error("SEMANTIC_REPAIR_STOP_UNPROVEN");
+    }
     if (db.prepare(`select 1 from generation_runs g join run_tasks d on d.run_id=g.id
       where g.operation='update' and json_extract(g.request_json,'$.operation')='repair'
         and json_extract(g.request_json,'$.sourceRun')=? and d.task_type='Draft' and d.item_id=? and d.language=?`)
@@ -331,7 +338,8 @@ export function repairSemanticSuccessor(db: DatabaseSync, sourceRun: string, req
       .run(planId,runId,draft.item_id,draft.logical_key,draft.title,draft.kind,draft.plan_json);
     db.prepare(`insert into run_tasks(id,run_id,plan_item_id,item_id,task_key,task_type,language,state,input_json,created_at,updated_at)
       values(?,?,?,?,?,'Draft',?,'QUEUED',?,?,?)`)
-      .run(randomUUID(),runId,planId,draft.item_id,"draft."+String(draft.logical_key),language,JSON.stringify(nextInput),now,now);
+      .run(randomUUID(),runId,planId,draft.item_id,"draft."+String(draft.logical_key),language,
+        JSON.stringify({...nextInput,...(review?{repair:review.reason}:{})}),now,now);
     registerSemanticSuccessor(db,{childRunId:runId,parentRunId:sourceRun,draftTaskId:binding.draftTaskId,requestHash});
     event(db,runId,"run.started",null,null,{operation:semanticRepairOperation,sourceRun,units:1,binding});
     return {runId,units:1};
