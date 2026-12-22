@@ -6,6 +6,7 @@ import { evaluateMarkdownReview, markdownReusableSections, markdownSectionPage, 
   semanticMarkdownReviewSchemaId } from "../dist/markdown-production.js";
 import { ClaimSources } from "../dist/standalone-sources.js";
 import { submissionRepairOf } from "../dist/public-diagnostic.js";
+import { semanticMarkdownReviewToolSchemas, validateSemanticMarkdownReviewToolInput } from "../dist/markdown-semantic.js";
 
 const ids = ["s"+"1".repeat(24),"s"+"2".repeat(24),"s"+"3".repeat(24)];
 const [flow,policy,diagnosis] = ids;
@@ -108,6 +109,60 @@ test("semantic negative proof records only problem chapters and rejects branch c
   assert.deepEqual(result.checkpoint.sections,draft.markdownV1.sections);
   assert.deepEqual(result.checkpoint.review,result.review);
   assert.deepEqual(markdownReusableSections(draft,input,{...result.checkpoint,verifierConfiguration:"same"},owner,"same"),[]);
+});
+
+test("derived Verification tool schemas are disjoint and retain their carrier's evidence and roles",t=>{
+  const {approve,revise}=fixture(t);
+  const {draftHash,decision,card,...wiki}=approve;
+  const {draftHash:reviseHash,decision:reviseDecision,...problems}=revise;
+  const cardInput={...wiki,card};
+  const wikiSchemas=semanticMarkdownReviewToolSchemas(false);
+  const cardSchemas=semanticMarkdownReviewToolSchemas(true);
+  assert.deepEqual(wikiSchemas.approve.required,["checks","coverage","facts"]);
+  assert.deepEqual(cardSchemas.approve.required,["checks","coverage","facts","card"]);
+  assert.deepEqual(wikiSchemas.revise.required,["issues"]);
+  assert.equal("draftHash" in cardSchemas.approve.properties,false);
+  assert.equal("decision" in cardSchemas.revise.properties,false);
+  assert.doesNotThrow(()=>validateSemanticMarkdownReviewToolInput("approve",false,wiki));
+  assert.doesNotThrow(()=>validateSemanticMarkdownReviewToolInput("approve",true,cardInput));
+  assert.doesNotThrow(()=>validateSemanticMarkdownReviewToolInput("revise",true,problems));
+  assert.throws(()=>validateSemanticMarkdownReviewToolInput("approve",true,wiki),/INVALID_TASK_RESULT/);
+  assert.throws(()=>validateSemanticMarkdownReviewToolInput("approve",false,cardInput),/INVALID_TASK_RESULT/);
+  assert.throws(()=>validateSemanticMarkdownReviewToolInput("revise",false,{...problems,decision:"revise"}),/INVALID_TASK_RESULT/);
+  const locator=cardSchemas.approve.properties.facts.items.properties.target;
+  assert.deepEqual(locator.anyOf.map(choice=>choice.required),[["block"],["chapter","excerpt"]]);
+  assert.ok(locator.anyOf.every(choice=>choice.additionalProperties===false));
+  const evidence=cardSchemas.approve.properties.facts.items.properties.evidence.items;
+  assert.deepEqual(evidence.required,["chapter","ordinal"]);
+});
+
+test("verification shape errors identify mixed locators and their complete allowed choices",t=>{
+  const {approve,revise}=fixture(t);
+  const blocker=structuredClone(revise);
+  blocker.issues[0].target={chapter:flow,excerpt:firstDecision,requirement:"q1"};
+  const approval=structuredClone(approve);
+  approval.facts[0].target={...approval.facts[0].target,block:"b1"};
+  const extraChapter=structuredClone(approve);
+  extraChapter.facts[0].target={block:"b1",chapter:flow};
+  const extraExcerpt=structuredClone(approve);
+  extraExcerpt.facts[0].target={block:"b1",excerpt:firstDecision};
+  const misplaced=structuredClone(approve);
+  misplaced.facts[0].excerpt=firstDecision;
+  for(const [result,field,choices] of [
+    [approval,"result.facts[0].target","{block} or {chapter, excerpt}"],
+    [extraChapter,"result.facts[0].target.chapter","{block} or {chapter, excerpt}"],
+    [extraExcerpt,"result.facts[0].target.excerpt","{block} or {chapter, excerpt}"],
+    [misplaced,"result.facts[0].excerpt","{block} or {chapter, excerpt}"],
+    [blocker,"result.issues[0].target","{block} or {chapter, excerpt} or {chapter, requirement}"],
+  ]){
+    const {decision,draftHash,...toolInput}=result;
+    assert.throws(()=>validateSemanticMarkdownReviewToolInput(decision,true,toolInput),error=>{
+      assert.equal(error.message,"INVALID_TASK_RESULT");
+      assert.equal(submissionRepairOf(error).field,field);
+      assert.ok(submissionRepairOf(error).reason.includes(choices));
+      return true;
+    });
+  }
 });
 
 test("semantic approval binds all explicit checks, registered cross-chapter proof and Card IDs", t=>{

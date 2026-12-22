@@ -13,8 +13,13 @@ const excerpt = z.string().min(1).max(4000).refine(value=>!!value.trim());
 const factId = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
 const registered = z.strictObject({chapter:id,ordinal:z.number().int().positive()});
 const evidence = z.union([registered,z.strictObject({sourceId:id})]);
-const passage = z.union([z.strictObject({block:id}),z.strictObject({chapter:id,excerpt})]);
-const target = z.union([passage,z.strictObject({chapter:id,requirement:id})]);
+const blockLocator = z.strictObject({block:id}).describe("Prefer the exact block identifier from a delivered draft page.");
+const excerptLocator = z.strictObject({chapter:id,excerpt}).describe("Use the chapter and a unique verbatim excerpt.");
+const requirementLocator = z.strictObject({chapter:id,requirement:id}).describe("Use only to locate a missing locked-plan requirement.");
+const passageChoices = [blockLocator,excerptLocator] as const;
+const findingChoices = [...passageChoices,requirementLocator] as const;
+const passage = z.union(passageChoices);
+const target = z.union(findingChoices);
 const issue = z.strictObject({target,severity:z.enum(["WARNING","BLOCKER"]),evidence:z.array(evidence).min(1),why:text,repair:text});
 const warning = issue.extend({severity:z.literal("WARNING")});
 const header = z.object({draftHash:z.string().regex(/^[a-f0-9]{64}$/)});
@@ -29,6 +34,27 @@ const semanticSubmission = z.discriminatedUnion("decision",[
   }),
 ]);
 export type SemanticMarkdownReviewSubmission = z.infer<typeof semanticSubmission>;
+type ReviewDecision = SemanticMarkdownReviewSubmission["decision"];
+
+function semanticToolInputs(isCard: boolean) {
+  const [revise,approve] = semanticSubmission.options;
+  const implicit = {decision:true,draftHash:true} as const;
+  const approval = approve.omit(implicit);
+  return {
+    approve:isCard ? approval.required({card:true}) : approval.omit({card:true}),
+    revise:revise.omit(implicit),
+  };
+}
+
+export function semanticMarkdownReviewToolSchemas(isCard: boolean) {
+  const {approve,revise} = semanticToolInputs(isCard);
+  return {approve:z.toJSONSchema(approve,{io:"input"}),revise:z.toJSONSchema(revise,{io:"input"})};
+}
+
+export function validateSemanticMarkdownReviewToolInput(decision: ReviewDecision, isCard: boolean, wire: unknown) {
+  const parsed = semanticToolInputs(isCard)[decision].safeParse(wire);
+  if (!parsed.success) rejectSubmissionShape(parsed.error,decision==="approve");
+}
 
 export function semanticMarkdownReviewShape(isCard: boolean) {
   const ref = {chapter:"Section ID from the directory",ordinal:1};
@@ -41,10 +67,10 @@ export function semanticMarkdownReviewShape(isCard: boolean) {
     {draftHash:"Current frozen Markdown SHA-256",decision:"approve",
       checks:{"<chapter>":{judgement:"Independent semantic assessment of this whole chapter",warnings:[warning]}},
       coverage:{q1:{chapters:["Section ID"],evidence:[ref],judgement:"How the assessed chapters satisfy the planned requirement"}},
-      facts:[{id:"fact1",target:{chapter:"Section ID",excerpt:"Unique verbatim text or use {block}"},evidence:[ref]}],
+      facts:[{id:"fact1",target:{block:"Block ID from the section"},evidence:[ref]}],
       ...(isCard ? {card:{summary:"fact1",constraints:[],guidance:[]}} : {}),
     },
-  ]};
+  ],targetRules:{facts:locatorCombinations(passageChoices),issuesAndWarnings:locatorCombinations(findingChoices)}};
 }
 
 type Chapter = MarkdownDraft["markdownV1"]["sections"][number];
@@ -184,6 +210,41 @@ class Problems {
   }
 }
 
+function locatorCombinations(choices: readonly {shape: object}[]) {
+  return choices.map(choice=>"{"+Object.keys(choice.shape).join(", ")+"}").join(" or ");
+}
+
+function rejectSubmissionShape(error: z.ZodError, approving: boolean): never {
+  const problems = new Problems();
+  const reviseWithBlocker = "Keep any independently supported BLOCKER. Submit decision=revise with draftHash and issues when a BLOCKER remains.";
+  for (const issue of error.issues) {
+    const path = issue.path;
+    const targetForm = path.at(-1)==="target"
+      ? "Use exactly one target form: "+locatorCombinations(path[0]==="facts" ? passageChoices : findingChoices)+"."
+      : undefined;
+    if (issue.code === "invalid_union" && targetForm) {
+      problems.add("INVALID_TASK_RESULT",repairPath(path),targetForm);
+    } else if (issue.code === "unrecognized_keys") {
+      for (const key of [...issue.keys].sort()) {
+        let reason = targetForm ?? "Remove fields belonging outside this decision branch.";
+        if (approving && !path.length && key === "issues")
+          reason = reviseWithBlocker;
+        if (path[0]==="facts" && path.length===2 && ["block","chapter","excerpt","requirement"].includes(key))
+          reason = "Put the location inside target, using exactly one form: "+locatorCombinations(passageChoices)+".";
+        problems.add("INVALID_TASK_RESULT",repairPath(safeFields.has(key) ? [...path,key] : path),reason);
+      }
+    } else {
+      const severity = approving && path.length === 5 && path[0] === "checks" &&
+        path[2] === "warnings" && path[4] === "severity";
+      const reason = severity ? "Approval checks allow only WARNING severity. "+reviseWithBlocker
+        : "Supply this field in the declared semantic Verification shape.";
+      problems.add("INVALID_TASK_RESULT",repairPath(path),reason);
+    }
+  }
+  problems.finish();
+  throw Error("INVALID_TASK_RESULT");
+}
+
 function coveredRange(ranges:readonly Range[],from:number,to:number) {
   for (const [start,end] of [...ranges].sort((a,b)=>a[0]-b[0])) {
     if (start > from) break;
@@ -198,27 +259,8 @@ export function evaluateSemanticMarkdown(draft:MarkdownDraft, epoch:number, rece
   canRead:(ref:Ref)=>boolean) {
   const problems = new Problems();
   const parsed = semanticSubmission.safeParse(wire);
-  if (!parsed.success) {
-    const approving = wire !== null && typeof wire === "object" && "decision" in wire && wire.decision === "approve";
-    const reviseWithBlocker = "Keep any independently supported BLOCKER. Submit decision=revise with draftHash and issues when a BLOCKER remains.";
-    for (const issue of parsed.error.issues) {
-      if (issue.code === "unrecognized_keys") {
-        for (const key of [...issue.keys].sort()) {
-          const reason = approving && !issue.path.length && key === "issues" ? reviseWithBlocker
-            : "Remove fields belonging outside this decision branch.";
-          problems.add("INVALID_TASK_RESULT",repairPath(safeFields.has(key) ? [...issue.path,key] : issue.path),reason);
-        }
-      } else {
-        const severity = approving && issue.path.length === 5 && issue.path[0] === "checks" &&
-          issue.path[2] === "warnings" && issue.path[4] === "severity";
-        const reason = severity ? "Approval checks allow only WARNING severity. " + reviseWithBlocker
-          : "Supply this field in the declared semantic Verification shape.";
-        problems.add("INVALID_TASK_RESULT",repairPath(issue.path),reason);
-      }
-    }
-    problems.finish();
-    throw Error("INVALID_TASK_RESULT");
-  }
+  if (!parsed.success) rejectSubmissionShape(parsed.error,
+    wire !== null && typeof wire === "object" && "decision" in wire && wire.decision === "approve");
   const result = parsed.data, {draftHash,sections} = draft.markdownV1;
   if (result.draftHash !== draftHash) throw Error("DRAFT_CHANGED");
   const current = receipt?.epoch === epoch && receipt.draftHash === draftHash ? receipt.sections : {};
