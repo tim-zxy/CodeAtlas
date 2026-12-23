@@ -64,3 +64,33 @@ test("context ranks explanations above incidental paths and fits complete linked
     db.close();
   }
 });
+
+test("default Context preserves a complete relevant example and decision table within its budget", () => {
+  const db = new DatabaseSync(":memory:",{enableForeignKeyConstraints:false});
+  try {
+    db.exec(readFileSync(new URL("../migrations/001-core.sql",import.meta.url),"utf8"));
+    const code = "```python\ndef retry_step(value):\n    return 'aborted' if value else 'success'\n````";
+    const table = "| Retry result | Behavior |\n|---|---|\n| success | returns the second result |\n| aborted | preserves the initial failure |";
+    const evidence = "The retry_step keeps the caller configuration.";
+    const body = "# Retry 🧪\n\n"+[code,table,evidence,evidence,("Unrelated details.\n".repeat(800))].join("\n\n");
+    db.prepare("insert into knowledge_items values('guide','scope','wiki_page','guide',null,'active',0)").run();
+    db.prepare("insert into knowledge_revisions values('rev','guide','en-US',1,'Retry','retry','markdown',?,'hash','snap',null,'generated','VERIFIED',?,'{}',0)")
+      .run(body,JSON.stringify([{text:evidence,ref:0}]));
+    db.prepare("insert into knowledge_publications values('guide','en-US','rev','CURRENT','NONE','[]',0,0)").run();
+    db.prepare("insert into knowledge_fts values('guide','rev','en-US','Retry',?)").run(body);
+    db.prepare("insert into source_references(id,revision_id,kind,repository_id,commit_sha,path,locator_json,role,observation) values('ref','rev','repository','repo',?,'retry.py','{\"start\":1,\"end\":3}','CITED','verified')").run('a'.repeat(40));
+    const packet = getContext(db,"scope","How does retry_step return success and aborted results?","en-US");
+    assert.ok(JSON.stringify(packet).length<=8000);
+    assert.equal(packet.truncated,true);
+    const [item] = packet.items;
+    const excerpts = [{offset:item.offset,content:item.content},...item.passages??[]];
+    assert.ok(excerpts.some(entry=>entry.content===code));
+    assert.ok(excerpts.some(entry=>entry.content===table));
+    assert.equal(item.evidenceFacts[0].text,evidence);
+    for (const {offset,content} of excerpts)
+      assert.equal(Array.from(body).slice(offset,offset+Array.from(content).length).join(""),content);
+    assert.ok(!excerpts.some(entry=>entry.content===evidence));
+  } finally {
+    db.close();
+  }
+});

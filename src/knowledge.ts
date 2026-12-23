@@ -289,6 +289,24 @@ function hasOnlyPrecedingNavigation(ref: ContextRef) {
     /^-{3,}$/.test(line) || (index === lines.length - 1 && Boolean(headingId) && line === `<a id="${headingId}"></a>`));
 }
 
+function markdownFences(body: string) {
+  const fences: {start:number;end:number;language:string}[] = [];
+  let open: {start:number;marker:string;language:string} | undefined;
+  for (const line of body.matchAll(/^ {0,3}(`{3,}|~{3,})([^\n]*)$/gm)) {
+    const [,marker,tail] = line;
+    if (open) {
+      if (marker[0]===open.marker[0] && marker.length>=open.marker.length && !tail.trim()) {
+        fences.push({start:open.start,end:line.index+line[0].length,language:open.language});
+        open=undefined;
+      }
+    } else if (marker[0]!=="`" || !tail.includes("`")) {
+      open={start:line.index,marker,language:tail.trim()};
+    }
+  }
+  if (open) fences.push({start:open.start,end:body.length,language:""});
+  return fences;
+}
+
 export function getContext(
   db: DatabaseSync,
   scope: string,
@@ -335,6 +353,7 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
   if (size() > budget) withheldDisputed = 0;
   if (size() > budget) throw Error("CONTEXT_BUDGET_TOO_SMALL");
   const names = queryIdentifiers(query);
+  const compactMarkdown = budget===8000 && !isPathQuery(query,names);
   let duplicatePassage: { item: ContextItem; passage: NonNullable<ContextItem["passages"]>[number];
     evidence: ContextItem["evidenceFacts"][number]; refs: ContextRef[]; refMap: Map<number, number>; anchor: number;
     matchesSnapshot: (ref: ContextRef) => boolean } | undefined;
@@ -377,6 +396,7 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
     });
     let nextOffset = 0;
     let nextIndex = 0;
+    const fences = compactMarkdown && !revision.integration ? markdownFences(body) : [];
     const passages = [...body.matchAll(/[^\n]+/g)].map((match) => {
       const line = match[0];
       const offset = nextOffset + match.index - nextIndex;
@@ -384,8 +404,28 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
       nextIndex = match.index + line.length;
       // Keep an exact, readable prefix when a Markdown line ends in a list of citations.
       const prose = line.replace(/(?:\s*[·•]?\s*\[[^\]]*\]\(https?:\/\/[^)]+\))+[.。\s]*$/, "").trimEnd();
-      return { offset, text: line, prose, score: score(prose.replace(/\[[^\]]*\]\([^)]*\)/g, "")) };
+      const position = match.index;
+      const insideFence = fences.some(fence=>position>=fence.start && position<fence.end);
+      return { offset, text: line, prose, score: score(prose.replace(/\[[^\]]*\]\([^)]*\)/g, "")), insideFence, atomic:false };
     });
+    const atomicPassages: typeof passages = [];
+    if (compactMarkdown && !revision.integration) {
+      const blocks = fences.filter(fence=>fence.language && !/^mermaid\b/i.test(fence.language) && fence.end-fence.start<=800);
+      for (const block of blocks) {
+        const text=body.slice(block.start,block.end), position=block.start;
+        const relevance=score(text);
+        if (relevance) atomicPassages.push({offset:Array.from(body.slice(0,position)).length,text,prose:text,score:relevance,
+          insideFence:false,atomic:true});
+      }
+      // A compact decision table preserves neighboring cases that a single highly ranked row can omit.
+      for (const table of body.matchAll(/^(?:\|[^\n]*\|[ \t]*(?:\n|$)){3,}/gm)) {
+        const text=table[0].trimEnd(), position=table.index;
+        if (text.length>1000 || !/^\|[\s:|-]+\|$/m.test(text) || fences.some(fence=>position>=fence.start && position<fence.end)) continue;
+        const relevance=score(text);
+        if (relevance) atomicPassages.push({offset:Array.from(body.slice(0,position)).length,text,prose:text,score:relevance*1.2,
+          insideFence:false,atomic:true});
+      }
+    }
     passages.sort((a, b) => b.score - a.score);
     const passageRef = (i: number, line = passages[0]?.text) => {
       const ref = refs[i];
@@ -410,14 +450,14 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
       + (passages[0]?.score ?? 0) + score(String(hit.title))
       + (ranked[0] ? ranked[0].score + relationScore(ranked[0].ordinal) : 0);
     const integration=revision.integration?JSON.parse(String(revision.integration)) as {action:string;factRoles:string[]}:undefined;
-    return { hit, body, refs, ranked, passages, related, relevance, anchor, passageRef,integration };
+    return { hit, body, refs, ranked, passages, atomicPassages, related, relevance, anchor, passageRef,integration };
   });
   if (!isPathQuery(query, names)) {
     candidates.sort((a,b) => b.relevance - a.relevance);
   }
   const coveredTerms = new Set<string>();
   const coveredLocations = new Set<string>();
-  for (const [index, { hit, body, refs, ranked, passages, related, anchor, passageRef,integration }] of candidates.entries()) {
+  for (const [index, { hit, body, refs, ranked, passages, atomicPassages, related, anchor, passageRef,integration }] of candidates.entries()) {
     const remaining = budget - size();
     const item: ContextItem = { ...hit,...(integration?{integrationAction:integration.action}:{}), total: Array.from(body).length, offset: 0, content: "", refs: [], evidenceFacts: [] };
     const start = size();
@@ -429,14 +469,16 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
     item.content = body;
     if (size() > bodyLimit) {
       item.content = "";
-      for (const passage of passages) {
-        if (!passage.prose || /^#/.test(passage.prose)) continue;
+      const excerpts = [...atomicPassages.sort((a,b)=>b.score-a.score),...passages];
+      for (const passage of excerpts) {
+        if (!passage.prose || /^#/.test(passage.prose) || passage.insideFence) continue;
         const offset = passage.offset;
         if (!item.content) {
           item.content = passage.prose;
           item.offset = offset;
           if (size() > bodyLimit) {
             item.content = "";
+            if (passage.atomic) continue;
             let room = bodyLimit - size();
             for (const char of passage.prose) {
               room -= JSON.stringify(char).length - 2;
@@ -537,6 +579,13 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
       item.refs.push(locator as ContextRef);
       if (size() > limit) items.pop();
     } else if (!item.content && !item.evidenceFacts.length) items.pop();
+    if (compactMarkdown && !integration && item.passages && items.includes(item)) {
+      item.passages = item.passages.filter(({offset,content})=>!item.evidenceFacts.some(fact=>fact.text===content) &&
+        ![...item.passages!,{offset:item.offset,content:item.content}].some(parent=>parent.offset<offset &&
+          Array.from(parent.content).length>offset-parent.offset && Array.from(parent.content).slice(offset-parent.offset,
+            offset-parent.offset+Array.from(content).length).join("")===content));
+      if (!item.passages.length) delete item.passages;
+    }
   }
   truncated = omittedEvidence || items.length < hits.length || items.some(i => i.total !== Array.from(i.content).length);
   // Several published revisions can verify the same contract. Keep each localized observation.
