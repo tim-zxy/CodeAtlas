@@ -469,7 +469,7 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
         const lead = prefix.match(/(?:^|\n)([^\n]+)\n[ \t\n]*$/u)?.[1] ?? "";
         if (/误用|反例|错误示例|anti[- ]?pattern|counterexample|\b(?:incorrect|wrong|avoid|pitfall)s?\b/iu.test((heading?.[0]??"")+"\n"+lead)) continue;
         const fixture = /测试|验收|校验|回归|夹具|\b(?:tests?|assertions?|fixtures?|validation)\b/iu.test(heading?.[0]??"") ||
-          /测试(?:用例|代码|示例|脚本|客户端|\s+client)|验收(?:脚本|用例|代码)|夹具|下面只验证|\b(?:test (?:fixtures?|cases?|clients?|scripts?)|mock (?:server|client)|validation script)\b/iu.test(lead);
+          /(?<!不是|并非)测试(?:用例|代码|示例|脚本|客户端|\s+client)|(?<!不是|并非)验收(?:脚本|用例|代码)|(?<!不是|并非)夹具|下面只验证|(?<!not (?:an? |the )?)\b(?:test (?:fixtures?|cases?|clients?|scripts?)|mock (?:server|client)|validation script)\b/iu.test(lead);
         if (wantsExample && !wantsTests && fixture) continue;
         const usageHeading = /用法|可照用|可执行|操作示例|操作步骤|操作卡|调用示例|\b(?:usage|recipe|implementation)\b/iu.test(heading?.[0]??"");
         const usageLead = /(?:下面|以下)(?:的)?\p{Script=Han}{0,8}函数|(?:可直接|可照用|可复用)的(?:函数|示例|写法)|\b(?:the following (?:function|call)|complete usage example|use this function)\b/iu.test(lead);

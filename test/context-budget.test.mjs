@@ -148,7 +148,7 @@ test("default caller usage selects the implementation rather than a fixture unde
     const fixture = "```python\ndef test_convert_using_fixture():\n"+"    # convert fixture setup\n".repeat(32)+"    assert convert('fixture')\n```";
     const usage = "```python\ndef convert(value):\n    return str(value)\n```";
     const body = ["# 文本转换 🧪", "## 接收调用方传入的值", "构造测试客户端以验证接口；没有运行期入口。",fixture,
-      "假设已有输入。下面的同步函数把调用方给的值转换为文本。",usage,"大部分篇幅描述历史。\n".repeat(700)].join("\n\n");
+      "假设已有输入。下面的同步函数把调用方给的值转换为文本，不是测试脚本。",usage,"大部分篇幅描述历史。\n".repeat(700)].join("\n\n");
     db.prepare("insert into knowledge_items values('guide','scope','wiki_page','guide',null,'active',0)").run();
     db.prepare("insert into knowledge_revisions values('rev','guide','zh-CN',1,'文本转换','guide','markdown',?,'hash','snap',null,'generated','VERIFIED','[]','{}',0)").run(body);
     db.prepare("insert into knowledge_publications values('guide','zh-CN','rev','CURRENT','NONE','[]',0,0)").run();
