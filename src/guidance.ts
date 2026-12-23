@@ -12,7 +12,7 @@ export const resultExamples = {
   finding: "specific evidence from the fixed source",
 };
 
-const overviewLocator = { path: "repository-relative path from an actual read", start: 1, end: 1 };
+const overviewLocator = { path: "covered-directory/observed-file", start: 1, end: 1 };
 const overviewClaim = { text: "Concise confirmed observation", evidence: [overviewLocator] };
 
 export const overviewLocatorResultShape = {
@@ -27,7 +27,7 @@ export const overviewLocatorResultShape = {
     mechanisms: ["Engineering questions or observed behavior"], constraints: ["Supported constraints"],
     unresolved: ["Remaining uncertainty"], evidence: [{ ...overviewLocator, entryPoint: true, coversCandidate: true }],
   }],
-  omitted: [{ candidate: 0, reason: "Grounded exclusion", evidence: overviewLocator }],
+  omitted: [{ candidate: 0, reason: "Grounded exclusion", evidence: { ...overviewLocator, path: "omitted-directory/observed-file" } }],
 };
 
 export const taskGuidance: Record<

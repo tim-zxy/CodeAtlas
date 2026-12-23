@@ -539,7 +539,8 @@ export function claim(
         "Use meaningful observations from fixed source. Submit only the real complete Overview, never examples, placeholder words, or validation probes.",
         "Put repository-relative path and inclusive absolute line numbers from actual reads under this lease beside each supported statement and domain. Core records the quotes and indices. Do not send global sources or refs in this shape.",
         "Set entryPoint:true for an actual entry into its domain. Set coversCandidate:true when the locator proves that a discovery directory belongs to this domain. Keep ordinary supporting locators unmarked. Every applicable candidate must have real coverage. An omitted candidate needs its own same-directory evidence unless the candidate has no readable evidence.",
-        "State unanswered questions and unfamiliar limits explicitly. Use empty arrays for inapplicable optional groups. Leave an unconfirmed audience absent. Keep implementation details needed by individual pages for the plan.",
+        "Use the current discovery indices and actual read paths. A candidate confirmed by understanding.modules, understanding.entryPoints or understanding.keyFacts needs evidenced domain coverage. Omit only candidates with neither coverage nor confirming observations. Evidence for an omission must belong to that omitted candidate.",
+        "Include the nested understanding.unknowns and the top-level omitted arrays, even when empty. Do not copy dependencyResults into result. State unanswered questions and unfamiliar limits explicitly. Leave an unconfirmed audience absent. Keep implementation details needed by individual pages for the plan.",
       );
     } else if (input.discovery) {
       shape = { ...shape, domains: [domainExample], omitted: [{ candidate: 1, reason: "why outside knowledge scope" }] };

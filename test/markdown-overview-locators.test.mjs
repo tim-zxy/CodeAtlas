@@ -312,6 +312,8 @@ test("Overview reports independent shape errors in one native MCP rejection", as
     assert.equal(claimed.failed,false);
     const task = claimed.body;
     assert.equal(task.taskType,"ProjectUnderstanding");
+    const example = task.resultShape;
+    assert.notEqual(dirname(example.domains[0].evidence[0].path), dirname(example.omitted[0].evidence.path));
     const binding = {taskId:task.taskId,leaseId:task.leaseId,epoch:task.claimEpoch};
     const active = checkpoint(task);
     const valid = draft(task);
