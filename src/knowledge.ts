@@ -385,6 +385,7 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
   const names = queryIdentifiers(query);
   const compactMarkdown = budget===8000 && !isPathQuery(query,names);
   const wantsExample = /怎么|怎样|如何|写法|示例|可执行|\b(?:how|implement|usage|example|snippet)\b/iu.test(query);
+  const wantsTests = /(?:测试|验收)(?:用例|示例|代码|脚本|夹具)|(?:怎么|怎样|如何)测试|\b(?:unit tests?|test (?:fixture|example|case)s?|how to test|write (?:a )?tests?)\b/iu.test(query);
   const titlePhrases = [...new Set([...lowerQuery.matchAll(/(?=(\p{Script=Han}{2}))/gu)].map(match=>match[1]))];
   let duplicatePassage: { item: ContextItem; passage: NonNullable<ContextItem["passages"]>[number];
     evidence: ContextItem["evidenceFacts"][number]; refs: ContextRef[]; refMap: Map<number, number>; anchor: number;
@@ -467,12 +468,17 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
         const heading = headings.findLast(hit=>hit.index<block.start);
         const lead = prefix.match(/(?:^|\n)([^\n]+)\n[ \t\n]*$/u)?.[1] ?? "";
         if (/误用|反例|错误示例|anti[- ]?pattern|counterexample|\b(?:incorrect|wrong|avoid|pitfall)s?\b/iu.test((heading?.[0]??"")+"\n"+lead)) continue;
-        const caption = (heading?.[0]??"")+"\n"+lead;
-        const example = wantsExample && !/测试|校验|\b(?:test|assertions?|fixture)\b/iu.test(heading?.[0]??"") &&
-          /示例|用法|可照用|操作|入口|\b(?:example|usage|recipe|implementation)\b/iu.test(caption);
-        const position = example && heading && block.start-heading.index<=350 ? heading.index : block.start;
+        const fixture = /测试|验收|校验|回归|夹具|\b(?:tests?|assertions?|fixtures?|validation)\b/iu.test(heading?.[0]??"") ||
+          /测试(?:用例|代码|示例|脚本|客户端|\s+client)|验收(?:脚本|用例|代码)|夹具|下面只验证|\b(?:test (?:fixtures?|cases?|clients?|scripts?)|mock (?:server|client)|validation script)\b/iu.test(lead);
+        if (wantsExample && !wantsTests && fixture) continue;
+        const usageHeading = /用法|可照用|可执行|操作示例|操作步骤|操作卡|调用示例|\b(?:usage|recipe|implementation)\b/iu.test(heading?.[0]??"");
+        const usageLead = /(?:下面|以下)(?:的)?\p{Script=Han}{0,8}函数|(?:可直接|可照用|可复用)的(?:函数|示例|写法)|\b(?:the following (?:function|call)|complete usage example|use this function)\b/iu.test(lead);
+        const example = wantsExample && !wantsTests && !fixture && (usageHeading || usageLead);
+        const previous = fences.findLast(fence=>fence.end<=block.start);
+        const position = example && heading && block.start-heading.index<=350 && (!previous || heading.index>=previous.end)
+          ? heading.index : block.start;
         const text=body.slice(position,block.end);
-        if (text.length>(example?2500:800)) continue;
+        if (text.length>(example || wantsTests?2500:800)) continue;
         const relevance=score(text);
         if (relevance) atomicPassages.push({offset:Array.from(body.slice(0,position)).length,text,prose:text,score:relevance,
           insideFence:false,atomic:true,example,code:true});

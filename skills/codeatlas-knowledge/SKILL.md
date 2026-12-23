@@ -13,6 +13,8 @@ For `seek_trusted_evidence`, continue through current Search or Context, inspect
 
 Answer the task with the decisive conditions, outcomes and supporting references. Keep each fact attached to the operation and scope it describes. If code is requested, provide one complete executable entry point that uses the caller's resources as requested. Include another example only if it uses the same lifetime and error-handling rules. Omit unsupported implementation details and report any gap that affects the task.
 
+When a published example meets the task, reuse its calling pattern and resource ownership. Change only the requested behavior and preserve the caller's other settings.
+
 Honor the requested lookup limits. When the user asks for one default Context lookup, query it once and answer from that result. When further reads are allowed and a decisive condition is missing, read the relevant published section or a bounded range of cited fixed source. Stop once the decision is supported.
 
 For a historical question, use the user-selected audit connection's `read_knowledge_history` with the exact scope, item, language and Revision. Report the fixed version, quality hold and any retirement information. Treat its result as historical evidence. When current knowledge is missing or disputed, give the bounded source check or the remaining gap.

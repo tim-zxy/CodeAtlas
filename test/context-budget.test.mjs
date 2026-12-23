@@ -140,3 +140,34 @@ test("default Context preserves the witnessed subject of a reviewed mid-line fac
     db.close();
   }
 });
+
+test("default caller usage selects the implementation rather than a fixture under a shared heading", () => {
+  const db = new DatabaseSync(":memory:",{enableForeignKeyConstraints:false});
+  try {
+    db.exec(readFileSync(new URL("../migrations/001-core.sql", import.meta.url), "utf8"));
+    const fixture = "```python\ndef test_convert_using_fixture():\n"+"    # convert fixture setup\n".repeat(32)+"    assert convert('fixture')\n```";
+    const usage = "```python\ndef convert(value):\n    return str(value)\n```";
+    const body = ["# 文本转换 🧪", "## 接收调用方传入的值", "构造测试客户端以验证接口；没有运行期入口。",fixture,
+      "假设已有输入。下面的同步函数把调用方给的值转换为文本。",usage,"大部分篇幅描述历史。\n".repeat(700)].join("\n\n");
+    db.prepare("insert into knowledge_items values('guide','scope','wiki_page','guide',null,'active',0)").run();
+    db.prepare("insert into knowledge_revisions values('rev','guide','zh-CN',1,'文本转换','guide','markdown',?,'hash','snap',null,'generated','VERIFIED','[]','{}',0)").run(body);
+    db.prepare("insert into knowledge_publications values('guide','zh-CN','rev','CURRENT','NONE','[]',0,0)").run();
+    db.prepare("insert into knowledge_fts values('guide','rev','zh-CN','文本转换',?)").run(body);
+    db.prepare("insert into source_references(id,revision_id,kind,repository_id,commit_sha,path,locator_json,role,observation) values('ref','rev','repository','repo',?,'convert.py','{\"start\":1,\"end\":3}','CITED','verified')").run('a'.repeat(40));
+    const contents = query => {
+      const result=getContext(db,"scope",query);
+      assert.ok(JSON.stringify(result).length<=8000);
+      const [item]=result.items;
+      const passages=[item,...item.passages??[]];
+      for(const p of passages) assert.equal(Array.from(body).slice(p.offset,p.offset+Array.from(p.content).length).join(""),p.content);
+      return passages.map(p=>p.content);
+    };
+    const runnable=contents("怎么写 convert 文本转换函数？");
+    assert.ok(runnable.some(content=>content.includes(usage)));
+    assert.ok(runnable.every(content=>!content.includes("test_convert_using_fixture")));
+    const tests=contents("如何写 convert 的测试示例和夹具？");
+    assert.ok(tests.some(content=>content.includes(fixture)));
+  } finally {
+    db.close();
+  }
+});
