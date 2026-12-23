@@ -283,7 +283,8 @@ export async function serve(
   );
   toolRegister(
     "get_knowledge_source",
-    { inputSchema: { scope: id, sourceId: id, objectRefs:z.boolean().optional() } },
+    { description: "Look up a registered external library source. For a Git citation, use its repository, pinned commit, path, and line range instead.",
+      inputSchema: { scope: id, sourceId: id, objectRefs:z.boolean().optional() } },
     (a) => reply(sourceDetails(db, readScope(a.scope), a.sourceId, {objectRefs:a.objectRefs})),
   );
   toolRegister(
@@ -294,6 +295,7 @@ export async function serve(
   toolRegister(
     "read_source_segments",
     {
+      description: "Read segments of an external library snapshot. This does not read a Git commit, repository snapshot, file path, or published knowledge revision.",
       inputSchema: {
         scope: id,
         snapshot: id,

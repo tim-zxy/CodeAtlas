@@ -29,7 +29,7 @@ function fixture(t) {
     git("add","."); git("-c","user.name=fixture","-c","user.email=fixture@example.invalid","commit","-qm","Pinned fixture");
     return git("rev-parse","HEAD");
   };
-  const firstCommit=commit("export const retry = 1;\nexport const wait = 2;\n");
+  const firstCommit=commit("export const retry = 1;\nexport const wait = 2;\nexport const ready = true;\nexport const start = 0;\n");
   const first=generate(db,repo,"first","en-US",{executor:"host",workflow:"markdown-v1"});
   const secondCommit=commit("export const retry = 3;\nexport const wait = 2;\n");
   const second=generate(db,repo,"second","en-US",{executor:"host",workflow:"markdown-v1"});
@@ -80,7 +80,7 @@ test("trusted offline export projects actual links and fixed evidence without ch
   const body=["# Overview","",`[Ready][peer] and [Held](./${feedback}.md) and [Quarantined](./${g4}.md)`,
     `[Missing](./${missing}.md) · [Other language](./${other}.md) · [Unknown](./guide/setup.md)`,
     `[Good](./${peer}.md#api-entry) and [Duplicate heading](./${peer}.md#api-entry-1) and [Bad](./${peer}.md#does-not-exist)`,
-    "[Same heading](#overview) · [Fixed](src/worker.js#L1-L2) · [Unregistered](src/private.js#L1) · [Past end](src/worker.js#L2-L99) · [Wrong pin](src/worker.js#L3) · [Ambiguous](src/worker.js#L1)",
+    "[Same heading](#overview) · [Fixed](src/worker.js#L1-L2) · [Unregistered](src/private.js#L1) · [Past end](src/worker.js#L2-L99) · [Wrong pin](src/worker.js#L4) · [Exact](src/worker.js#L1) · [Ambiguous](src/worker.js#L2)",
     "[Outside](../private.md) · [Encoded](%2e%2e/private.md) · [Disk](C:%5Csecret.md) · [Script](javascript:pass)",
     "![Remote asset][image] · ![Local asset](./assets/one.png) · [Outside site](https://example.com/a)",
     "","> Code `[still code](private.md)` and [actual][peer]", "",diagram,"",
@@ -103,9 +103,12 @@ test("trusted offline export projects actual links and fixed evidence without ch
   const duplicateRefId=randomUUID(), shortRefId=randomUUID(), peerRefId=randomUUID(), wrongPinRefId=randomUUID();
   cite.run(duplicateRefId,current,repoId,firstCommit,'{"start":1,"end":2}',exact);
   cite.run(shortRefId,current,repoId,firstCommit,'{"start":1,"end":1}',hash("export const retry = 1;"));
+  const longRefId=randomUUID(), overlappingRefId=randomUUID();
+  cite.run(longRefId,current,repoId,firstCommit,'{"start":1,"end":3}',hash("export const retry = 1;\nexport const wait = 2;\nexport const ready = true;"));
+  cite.run(overlappingRefId,current,repoId,firstCommit,'{"start":2,"end":3}',hash("export const wait = 2;\nexport const ready = true;"));
   cite.run(peerRefId,peerRev,repoId,secondCommit,'{"start":1,"end":1}',hash("export const retry = 3;"));
   db.prepare(`insert into source_references(id,revision_id,kind,repository_id,commit_sha,path,locator_json,content_hash,role,proof_kind,observation)
-    values(?,?,'repository',?,?,'src/worker.js','{"start":3,"end":3}',?,'VERIFIED','LOCATOR','verified')`)
+    values(?,?,'repository',?,?,'src/worker.js','{"start":4,"end":4}',?,'VERIFIED','LOCATOR','verified')`)
     .run(wrongPinRefId,current,repoId,secondCommit,"a".repeat(64));
 
   const out=join(home,"offline");
@@ -130,18 +133,21 @@ test("trusted offline export projects actual links and fixed evidence without ch
   assert.equal(sources.split(repoId).length-1,1);
   assert.equal(sources.split(firstCommit).length-1,1);
   assert.ok(!sources.includes(secondCommit) && !sources.includes(wrongPinRefId));
-  assert.deepEqual(sources.trimEnd().split("\n").slice(-3),[
+  assert.deepEqual(sources.trimEnd().split("\n").slice(-5),[
     "1. ` src/worker.js#L1-L2 ` · refId ` "+refId+" `",
     "2. ` src/worker.js#L1-L2 ` · refId ` "+duplicateRefId+" `",
     "3. ` src/worker.js#L1-L1 ` · refId ` "+shortRefId+" `",
+    "4. ` src/worker.js#L1-L3 ` · refId ` "+longRefId+" `",
+    "5. ` src/worker.js#L2-L3 ` · refId ` "+overlappingRefId+" `",
   ]);
   const peerSources=read(out,`${peer}.md`).split("## Fixed sources\n")[1];
   assert.ok(peerSources.includes(secondCommit) && peerSources.includes(peerRefId));
   assert.ok(!peerSources.includes(firstCommit) && !peerSources.includes(refId));
   assert.ok(projected.includes("UNVERIFIED_SOURCE"));
   assert.match(projected,/Ambiguous \(Unavailable offline · UNVERIFIED_SOURCE\)/);
+  assert.match(projected,/Exact \(Fixed Git/);
   assert.match(projected,/Fixed \(Fixed Git/);
-  assert.ok(!projected.includes("Fixed Git ` src/worker.js#L3 `"));
+  assert.ok(!projected.includes("Fixed Git ` src/worker.js#L4 `"));
   assert.ok(!rendered.some(tag=>tag.name==="img" || tag.name==="script"));
   assert.ok(!projected.includes("HIDDEN") && !projected.includes("OLD-HELD-CONTENT"));
   const index=read(out,"index.md");

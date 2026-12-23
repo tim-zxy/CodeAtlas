@@ -331,7 +331,8 @@ function offlineExport(db: DatabaseSync, scope: string, language: string, stage:
         const matches = fixed.filter(ref=>ref.path===path &&
           Number.isSafeInteger(last) && first<=last && first>=Number(ref.locator.start) && last<=Number(ref.locator.end));
         const positions = new Set(matches.map(ref=>JSON.stringify([ref.repositoryId,ref.commitSha,ref.path,ref.locator.start,ref.locator.end])));
-        if (positions.size===1) {
+        const exact = matches.some(ref=>ref.locator.start===first && ref.locator.end===last);
+        if (exact || positions.size===1) {
           return {note:(zh ? "固定 Git" : "Fixed Git")+" "+code(path+"#L"+first+(last===first ? "" : "-L"+last))};
         }
       }
