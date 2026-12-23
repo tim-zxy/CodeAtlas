@@ -164,12 +164,17 @@ export function checkDomains(raw: unknown, skipped: unknown,
       assigned.add(i);
     }
   }
-  for (const skip of omitted.data) {
+  for (const [index, skip] of omitted.data.entries()) {
     if (!candidates[skip.candidate] || assigned.has(skip.candidate)) throw Error("INVALID_DISCOVERY_DISPOSITION");
     if (workflow && !workflow.opaqueOmissions.has(skip.candidate) && !refs.some(ref=>matchesDiscoveryCandidate(candidates[skip.candidate],ref)))
       throw Error("UNOBSERVED_DISCOVERY_OMISSION");
-    if (workflow?.confirmedRefs.some(index=>matchesDiscoveryCandidate(candidates[skip.candidate],refs[index])))
-      throw Error("OMITTED_CONFIRMED_CANDIDATE");
+    if (workflow?.confirmedRefs.some(index=>matchesDiscoveryCandidate(candidates[skip.candidate],refs[index]))) {
+      const error = Error("OMITTED_CONFIRMED_CANDIDATE");
+      throw workflow.reportSubmissionRepair ? withSubmissionRepair(error, {
+        field: `result.omitted[${index}].candidate`,
+        reason: `Candidate ${skip.candidate} is confirmed by evidence in understanding.modules, understanding.entryPoints, or understanding.keyFacts. Cover it with a domain; correct the conflicting claim only if the fixed source warrants it.`,
+      }) : error;
+    }
     assigned.add(skip.candidate);
   }
   if (assigned.size !== candidates.length) throw Error("INCOMPLETE_DISCOVERY_COVERAGE");

@@ -205,6 +205,8 @@ test("domain-locators preserves per-domain roles, validates direct omissions and
   wrongOmission.omitted[0].evidence = queueTest;
   const missingOmissionEvidence = structuredClone(valid);
   delete missingOmissionEvidence.omitted[0].evidence;
+  const confirmedOmission = structuredClone(valid);
+  confirmedOmission.understanding.modules.push({ text: "The fixture includes a maintenance guide.", evidence: [docs] });
   const borrowedCoverage = structuredClone(valid);
   delete borrowedCoverage.domains[1].evidence[0].coversCandidate;
   const unassigned = structuredClone(valid);
@@ -242,6 +244,8 @@ test("domain-locators preserves per-domain roles, validates direct omissions and
   for (const [rejected, message, field, reason] of [
     [unassigned, "INCOMPLETE_DISCOVERY_COVERAGE", "result.domains",
       `Cover or explicitly omit these unassigned discovery candidate indices (zero-based): ${missingIndices.join(", ")}.`],
+    [confirmedOmission, "OMITTED_CONFIRMED_CANDIDATE", "result.omitted[0].candidate",
+      `Candidate ${valid.omitted[0].candidate} is confirmed by evidence in understanding.modules, understanding.entryPoints, or understanding.keyFacts. Cover it with a domain; correct the conflicting claim only if the fixed source warrants it.`],
     [oversizedDomain, "INVALID_LOCATOR_OVERVIEW", "result.domains[0].evidence", "Maximum allowed for this field: 16 entries."],
     [missingMarker, "MISSING_EVIDENCE", "result.overviewSchema",
       'Include overviewSchema: "domain-locators-v1" when submitting locator evidence for this Overview.'],
