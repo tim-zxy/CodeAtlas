@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -90,6 +91,51 @@ test("default Context preserves a complete relevant example and decision table w
     for (const {offset,content} of excerpts)
       assert.equal(Array.from(body).slice(offset,offset+Array.from(content).length).join(""),content);
     assert.ok(!excerpts.some(entry=>entry.content===evidence));
+  } finally {
+    db.close();
+  }
+});
+
+test("default Context preserves the witnessed subject of a reviewed mid-line fact and skips unlabeled misuse", () => {
+  const db = new DatabaseSync(":memory:",{enableForeignKeyConstraints:false});
+  const hash = value => createHash("sha256").update(value).digest("hex");
+  try {
+    db.exec(readFileSync(new URL("../migrations/001-core.sql", import.meta.url), "utf8"));
+    const chapter = "## Retry semantics\n\n- The explicit replacement path also preserves the first retry slot.\n";
+    const fact = "also preserves the first retry slot.";
+    const intro = "# Retry 🧪\n\n";
+    const code = "```python\ndef retry(flag):\n"+"    # complete implementation\n".repeat(32)+"    return bool(flag)\n```";
+    const negative = "```python\nretry_when_forbidden()\n```";
+    const body = intro+chapter+"\n## Usage\n\n"+code+"\n\n## Incorrect example\n\n"+negative+"\n"+"Unrelated details.\n".repeat(800);
+    const draftHash = hash(body);
+    const task = db.prepare(`insert into run_tasks(id,run_id,item_id,task_key,task_type,language,state,input_json,output_json,result_hash,created_at,updated_at)
+      values(?,'run','guide',?,?,'en-US','SUCCEEDED',?,?,?,0,0)`);
+    task.run("draft","draft","Draft","{}",JSON.stringify({markdownV1:{draftHash,sections:[{id:"section",from:intro.length,end:intro.length+chapter.length,hash:hash(chapter)}]}}),"result");
+    const verified = {draftHash,supported:true,keyFacts:[{sectionId:"section",anchorLine:3,excerpt:fact}]};
+    task.run("review","review","Verification",JSON.stringify({draftTask:"draft",draftHash:"result",markdownReviewSchema:"markdown-review-semantic-v1"}),JSON.stringify(verified),"decision");
+    db.prepare("insert into knowledge_items values('guide','scope','wiki_page','guide',null,'active',0)").run();
+    db.prepare("insert into knowledge_revisions values('rev','guide','en-US',1,'Retry','retry','markdown',?,?,'snap','run','generated','VERIFIED',?,?,0)")
+      .run(body,draftHash,JSON.stringify([{text:fact,ref:0}]),JSON.stringify({verifier:"review"}));
+    db.prepare("insert into knowledge_publications values('guide','en-US','rev','CURRENT','NONE','[]',0,0)").run();
+    db.prepare("insert into knowledge_fts values('guide','rev','en-US','Retry',?)").run(body);
+    db.prepare("insert into source_references(id,revision_id,kind,repository_id,commit_sha,path,locator_json,role,observation) values('ref','rev','repository','repo',?,'retry.py','{\"start\":1,\"end\":3}','CITED','verified')").run('a'.repeat(40));
+    const ask = (maxChars) => getContext(db,"scope","How do I write a retry example that preserves the first retry slot?","en-US",maxChars);
+    const packet = ask();
+    assert.ok(JSON.stringify(packet).length<=8000);
+    const item = packet.items[0];
+    const excerpts = [{offset:item.offset,content:item.content},...item.passages??[]];
+    assert.ok(excerpts.some(e=>e.content.includes(code)));
+    assert.ok(!excerpts.some(e=>e.content.includes(negative)));
+    assert.ok(excerpts.some(e=>e.content.includes("The explicit replacement path "+fact)));
+    assert.equal(item.evidenceFacts[0].text,fact);
+    for (const {offset,content} of excerpts)
+      assert.equal(Array.from(body).slice(offset,offset+Array.from(content).length).join(""),content);
+    db.prepare("update run_tasks set output_json=? where id='review'").run(JSON.stringify({...verified,keyFacts:[{...verified.keyFacts[0],anchorLine:2}]}));
+    assert.deepEqual(ask().items[0].evidenceFacts,[]);
+    assert.equal(ask(4000).items[0].evidenceFacts[0].text,fact);
+    db.prepare("update run_tasks set output_json=?,run_id='other' where id='review'").run(JSON.stringify(verified));
+    db.prepare("update run_tasks set run_id='other' where id='draft'").run();
+    assert.deepEqual(ask().items[0].evidenceFacts,[]);
   } finally {
     db.close();
   }

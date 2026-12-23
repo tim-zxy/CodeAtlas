@@ -307,6 +307,36 @@ function markdownFences(body: string) {
   return fences;
 }
 
+// Preserve the approved fact text, but keep its original subject beside a mid-line excerpt.
+type ReviewedFactLocation = {sectionId:string; anchorLine:number; excerpt:string};
+type DraftChapterLocation = {id:string; from:number; end:number; hash:string};
+function factSurroundingLine(body: string, fact: string, located: ReviewedFactLocation | undefined,
+  chapters: DraftChapterLocation[]): {offset:number;content:string} | false | undefined {
+  if (!located || located.excerpt!==fact || !Number.isSafeInteger(located.anchorLine) || located.anchorLine<1) return false;
+  const chapter = chapters.find(section=>section?.id===located.sectionId);
+  if (!chapter || !Number.isSafeInteger(chapter.from) || !Number.isSafeInteger(chapter.end) ||
+      chapter.from<0 || chapter.end<=chapter.from || chapter.end>body.length) return false;
+  const text = body.slice(chapter.from,chapter.end);
+  if (hash(text)!==chapter.hash) return false;
+  const lines = text.split("\n");
+  const lineIndex = located.anchorLine-1;
+  const line = lines[lineIndex];
+  if (line===undefined) return false;
+  const tail = lines.slice(lineIndex).join("\n");
+  const firstLine = fact.split("\n",1)[0];
+  const match = line.indexOf(firstLine);
+  if (match<0 || line.indexOf(firstLine,match+1)>=0 || !tail.startsWith(fact,match)) return false;
+  if (/^\s*(?:[-*+]\s+|\d+\.\s+|>\s*)?$/u.test(line.slice(0,match))) return;
+  const start = chapter.from + (lineIndex ? lines.slice(0,lineIndex).join("\n").length+1 : 0);
+  const end = tail.indexOf("\n",match+fact.length);
+  return {offset:Array.from(body.slice(0,start)).length,content:end<0?tail:tail.slice(0,end)};
+}
+
+function containsContext(passage:{offset:number;content:string}, context:{offset:number;content:string}) {
+  const local = context.offset-passage.offset;
+  return local>=0 && Array.from(passage.content).slice(local,local+Array.from(context.content).length).join("")===context.content;
+}
+
 export function getContext(
   db: DatabaseSync,
   scope: string,
@@ -354,6 +384,8 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
   if (size() > budget) throw Error("CONTEXT_BUDGET_TOO_SMALL");
   const names = queryIdentifiers(query);
   const compactMarkdown = budget===8000 && !isPathQuery(query,names);
+  const wantsExample = /怎么|怎样|如何|写法|示例|可执行|\b(?:how|implement|usage|example|snippet)\b/iu.test(query);
+  const titlePhrases = [...new Set([...lowerQuery.matchAll(/(?=(\p{Script=Han}{2}))/gu)].map(match=>match[1]))];
   let duplicatePassage: { item: ContextItem; passage: NonNullable<ContextItem["passages"]>[number];
     evidence: ContextItem["evidenceFacts"][number]; refs: ContextRef[]; refMap: Map<number, number>; anchor: number;
     matchesSnapshot: (ref: ContextRef) => boolean } | undefined;
@@ -369,13 +401,30 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
   };
   const candidates = undisputed.map(({hit,related}, rank) => {
     const revision = db.prepare(
-      `select r.content,r.key_facts_json,json_extract(r.metadata_json,'$.integration') integration,json_extract(d.output_json,'$.refs') draftRefs
+      `select r.content,r.content_hash,r.key_facts_json,json_extract(r.metadata_json,'$.integration') integration,
+       json_extract(v.input_json,'$.markdownReviewSchema') reviewSchema, json_extract(d.output_json,'$.refs') draftRefs,
+       case when json_type(r.metadata_json,'$.relatedKeys')='array' then json_extract(r.metadata_json,'$.relatedKeys')
+         when json_type(v.input_json,'$.relatedKeys')='array' then json_extract(v.input_json,'$.relatedKeys') end relatedKeys,
+       json_extract(d.output_json,'$.markdownV1.draftHash') draftBodyHash,
+       case when json_type(d.output_json,'$.markdownV1.sections')='array' then json_extract(d.output_json,'$.markdownV1.sections') end draftSections,
+       case when v.task_type='Verification' and v.state='SUCCEEDED' and v.run_id=r.run_id and v.item_id=r.item_id
+         and v.language=r.language and json_extract(v.output_json,'$.supported')=1
+         and json_type(v.output_json,'$.keyFacts')='array'
+         and json_extract(v.output_json,'$.draftHash')=r.content_hash then json_extract(v.output_json,'$.keyFacts') end reviewedFacts
        from knowledge_revisions r left join run_tasks v on v.id=json_extract(r.metadata_json,'$.verifier')
-       left join run_tasks d on d.id=json_extract(v.input_json,'$.draftTask')
-         and d.result_hash=json_extract(v.input_json,'$.draftHash') where r.id=?`,
+       left join run_tasks d on d.id=json_extract(v.input_json,'$.draftTask') and d.run_id=v.run_id
+         and d.item_id=v.item_id and d.language=v.language and d.plan_item_id is v.plan_item_id
+         and d.task_type='Draft' and d.state='SUCCEEDED' and d.result_hash=json_extract(v.input_json,'$.draftHash') where r.id=?`,
     ).get(hit.revisionId)!;
     const body = String(revision.content);
     const facts: Fact[] = JSON.parse(String(revision.key_facts_json));
+    let contextLines: (ReturnType<typeof factSurroundingLine>)[] = [];
+    if (compactMarkdown && !revision.integration && revision.reviewSchema==='markdown-review-semantic-v1') {
+      const hasDraftBinding = revision.draftBodyHash===revision.content_hash && hash(body)===revision.content_hash;
+      const reviewedFacts: ReviewedFactLocation[] = hasDraftBinding ? JSON.parse(String(revision.reviewedFacts??'[]')) : [];
+      const chapters: DraftChapterLocation[] = hasDraftBinding ? JSON.parse(String(revision.draftSections??'[]')) : [];
+      contextLines = facts.map((fact,ordinal)=>factSurroundingLine(body,fact.text,reviewedFacts[ordinal],chapters));
+    }
     const draftRefs: { quote?: string }[] = JSON.parse(String(revision.draftRefs ?? "[]")) ?? [];
     const refs = db.prepare(
       `select id refId,kind sourceKind,external_snapshot_id externalSnapshotId,
@@ -406,16 +455,27 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
       const prose = line.replace(/(?:\s*[·•]?\s*\[[^\]]*\]\(https?:\/\/[^)]+\))+[.。\s]*$/, "").trimEnd();
       const position = match.index;
       const insideFence = fences.some(fence=>position>=fence.start && position<fence.end);
-      return { offset, text: line, prose, score: score(prose.replace(/\[[^\]]*\]\([^)]*\)/g, "")), insideFence, atomic:false };
+      return { offset, text: line, prose, score: score(prose.replace(/\[[^\]]*\]\([^)]*\)/g, "")), insideFence, atomic:false, example:false, code:false };
     });
     const atomicPassages: typeof passages = [];
     if (compactMarkdown && !revision.integration) {
-      const blocks = fences.filter(fence=>fence.language && !/^mermaid\b/i.test(fence.language) && fence.end-fence.start<=800);
+      const blocks = fences.filter(fence=>fence.language && !/^mermaid\b/i.test(fence.language));
+      const headings = [...body.matchAll(/^#{1,6}[ \t]+[^\n]+/gm)].filter(hit=>
+        !fences.some(fence=>hit.index>=fence.start && hit.index<fence.end));
       for (const block of blocks) {
-        const text=body.slice(block.start,block.end), position=block.start;
+        const prefix = body.slice(0,block.start);
+        const heading = headings.findLast(hit=>hit.index<block.start);
+        const lead = prefix.match(/(?:^|\n)([^\n]+)\n[ \t\n]*$/u)?.[1] ?? "";
+        if (/误用|反例|错误示例|anti[- ]?pattern|counterexample|\b(?:incorrect|wrong|avoid|pitfall)s?\b/iu.test((heading?.[0]??"")+"\n"+lead)) continue;
+        const caption = (heading?.[0]??"")+"\n"+lead;
+        const example = wantsExample && !/测试|校验|\b(?:test|assertions?|fixture)\b/iu.test(heading?.[0]??"") &&
+          /示例|用法|可照用|操作|入口|\b(?:example|usage|recipe|implementation)\b/iu.test(caption);
+        const position = example && heading && block.start-heading.index<=350 ? heading.index : block.start;
+        const text=body.slice(position,block.end);
+        if (text.length>(example?2500:800)) continue;
         const relevance=score(text);
         if (relevance) atomicPassages.push({offset:Array.from(body.slice(0,position)).length,text,prose:text,score:relevance,
-          insideFence:false,atomic:true});
+          insideFence:false,atomic:true,example,code:true});
       }
       // A compact decision table preserves neighboring cases that a single highly ranked row can omit.
       for (const table of body.matchAll(/^(?:\|[^\n]*\|[ \t]*(?:\n|$)){3,}/gm)) {
@@ -423,7 +483,7 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
         if (text.length>1000 || !/^\|[\s:|-]+\|$/m.test(text) || fences.some(fence=>position>=fence.start && position<fence.end)) continue;
         const relevance=score(text);
         if (relevance) atomicPassages.push({offset:Array.from(body.slice(0,position)).length,text,prose:text,score:relevance*1.2,
-          insideFence:false,atomic:true});
+          insideFence:false,atomic:true,example:false,code:false});
       }
     }
     passages.sort((a, b) => b.score - a.score);
@@ -440,23 +500,39 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
       const pathMatch = indices.some(i => names.some(n => String(refs[i]?.path ?? "").toLowerCase().includes(n)));
       const quoteScore = Math.max(0, ...indices.map(i => score(String(refs[i]?.quote ?? ""))));
       const anchorMatch = Boolean(anchor?.score && indices.includes(anchor.i));
-      return { fact, ordinal, indices, anchorMatch, terms:matches(fact.text), score: score(fact.text) + quoteScore / 2 + Number(pathMatch) + (indices.some(i => passageRef(i)) ? 2 : 0) };
+      return { fact, ordinal, indices, anchorMatch, contextLine:contextLines[ordinal], terms:matches(fact.text), score: score(fact.text) + quoteScore / 2 + Number(pathMatch) + (indices.some(i => passageRef(i)) ? 2 : 0) };
     });
     const relationScore = (ordinal: number) => Math.max(0, ...related
       .filter(r => r.evidence[0].fact === ordinal)
       .map(r => score(r.key + " " + r.contract) + 1));
     ranked.sort((a,b) => b.score + relationScore(b.ordinal) - a.score - relationScore(a.ordinal));
-    const relevance = score(passages.map(p => p.prose).join(" ")) + 3 / (rank + 1)
+    const title = String(hit.title);
+    const titleMatch = compactMarkdown && !revision.integration && wantsExample ?
+      titlePhrases.filter(phrase=>title.includes(phrase)).length : 0;
+    const relevance = score(passages.map(p => p.prose).join(" ")) + 3 / (rank + 1) + 12*titleMatch
       + (passages[0]?.score ?? 0) + score(String(hit.title))
       + (ranked[0] ? ranked[0].score + relationScore(ranked[0].ordinal) : 0);
     const integration=revision.integration?JSON.parse(String(revision.integration)) as {action:string;factRoles:string[]}:undefined;
-    return { hit, body, refs, ranked, passages, atomicPassages, related, relevance, anchor, passageRef,integration };
+    const rawRelatedKeys: unknown = compactMarkdown && wantsExample && !integration ? JSON.parse(String(revision.relatedKeys??'[]')) : [];
+    const relatedKeys = Array.isArray(rawRelatedKeys) ? rawRelatedKeys.filter(key=>typeof key==="string") as string[] : [];
+    return { hit, body, refs, ranked, passages, atomicPassages, related, relevance, anchor, passageRef,integration,relatedKeys };
   });
   if (!isPathQuery(query, names)) {
     candidates.sort((a,b) => b.relevance - a.relevance);
   }
+  const primary = candidates[0];
+  const isCurrentVerified = ({hit,integration}: typeof candidates[number])=>!integration &&
+    hit.verification==="VERIFIED" && hit.freshness==="CURRENT" && hit.conflict==="NONE";
+  if (compactMarkdown && wantsExample && primary && isCurrentVerified(primary)) {
+    const companion = candidates.findIndex(candidate=>isCurrentVerified(candidate) &&
+      ((candidate.hit.kind==="wiki_page" && primary.hit.kind==="knowledge_card") ||
+       (candidate.hit.kind==="knowledge_card" && primary.hit.kind==="wiki_page")) &&
+      primary.relatedKeys.includes(String(candidate.hit.logicalKey)) && candidate.relatedKeys.includes(String(primary.hit.logicalKey)));
+    if (companion>1) candidates.splice(1,0,...candidates.splice(companion,1));
+  }
   const coveredTerms = new Set<string>();
   const coveredLocations = new Set<string>();
+  const itemsWithRequiredContext = new Set<ContextItem>();
   for (const [index, { hit, body, refs, ranked, passages, atomicPassages, related, anchor, passageRef,integration }] of candidates.entries()) {
     const remaining = budget - size();
     const item: ContextItem = { ...hit,...(integration?{integrationAction:integration.action}:{}), total: Array.from(body).length, offset: 0, content: "", refs: [], evidenceFacts: [] };
@@ -465,13 +541,16 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
     items.push(item);
     if (size() > limit) { items.pop(); continue; }
     // Keep page excerpts verbatim, with code-point offsets into the immutable revision.
-    const bodyLimit = size() + Math.ceil((limit - size()) * 0.35);
+    const bodyLimit = size() + Math.ceil((limit - size()) * (atomicPassages.some(p=>p.example)?0.68:0.35));
     item.content = body;
     if (size() > bodyLimit) {
       item.content = "";
-      const excerpts = [...atomicPassages.sort((a,b)=>b.score-a.score),...passages];
+      const primaryExample = atomicPassages.find(block=>block.example);
+      const rankedBlocks = atomicPassages.filter(block=>block!==primaryExample && (!primaryExample || !block.code))
+        .sort((a,b)=>b.score-a.score);
+      const excerpts = [...(primaryExample?[primaryExample]:[]),...rankedBlocks,...passages];
       for (const passage of excerpts) {
-        if (!passage.prose || /^#/.test(passage.prose) || passage.insideFence) continue;
+        if (!passage.prose || !passage.atomic && /^#/.test(passage.prose) || passage.insideFence) continue;
         const offset = passage.offset;
         if (!item.content) {
           item.content = passage.prose;
@@ -502,6 +581,7 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
       .map(p => ranked.find(r => r.indices.some(i => passageRef(i, p.text))))
       .filter(r => r !== undefined);
     const pending = [...ranked].reverse();
+    const requiredContexts: {offset:number;content:string}[] = [];
     const locations = refs.map(ref => JSON.stringify([ref.repositoryId, ref.commitSha, ref.externalSnapshotId, ref.path, ref.locator]));
     const priority = (r: typeof ranked[number]) => {
       const fresh = r.terms.filter(t => !coveredTerms.has(t.term));
@@ -515,9 +595,13 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
       if (rerank) pending.sort((a,b) => priority(a) - priority(b) || a.score - b.score || b.ordinal - a.ordinal);
       rerank = false;
       const selected = pending.pop()!;
-      const { fact, ordinal, indices, score: relevance } = selected;
+      const { fact, ordinal, indices, contextLine, score: relevance } = selected;
       const links = related.filter(r => r.evidence[0].fact === ordinal);
       if ((!relevance && !links.length) || indices.some(i => !refs[i])) continue;
+      if (contextLine===false) { omittedEvidence = true; continue; }
+      const hasContext = contextLine && [item,...(item.passages??[])].some(p=>containsContext(p,contextLine));
+      const addedContext = contextLine && !hasContext;
+      if (addedContext) (item.passages ??= []).push(contextLine);
       const previousRefs = item.refs.length, previousRelations = relations.length;
       const mapped = indices.map(i => {
         if (!refMap.has(i)) {
@@ -541,9 +625,10 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
         omittedEvidence = true;
         item.refs.length = previousRefs;
         item.evidenceFacts.pop();
+        if (addedContext) item.passages!.pop();
         relations.length = previousRelations;
         for (const i of indices) if (refMap.get(i)! >= previousRefs) refMap.delete(i);
-        if (!duplicatePassage && item === items[0] && budget === 8000 && names.length === 0 && anchor?.score && surrounding &&
+        if (!contextLine && !duplicatePassage && item === items[0] && budget === 8000 && names.length === 0 && anchor?.score && surrounding &&
             !integration && !related.length && item.freshness === "CURRENT" && item.verification === "VERIFIED" && item.conflict === "NONE" &&
             hasNovelQueryTerm(item, fact.text)) {
           const citations = indices.map(i => refs[i]);
@@ -555,6 +640,7 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
           }
         }
       } else {
+        if (contextLine) requiredContexts.push(contextLine);
         const before = coveredTerms.size;
         for (const term of selected.terms) coveredTerms.add(term.term);
         const previousLocations = coveredLocations.size;
@@ -579,11 +665,11 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
       item.refs.push(locator as ContextRef);
       if (size() > limit) items.pop();
     } else if (!item.content && !item.evidenceFacts.length) items.pop();
+    if (requiredContexts.length) itemsWithRequiredContext.add(item);
     if (compactMarkdown && !integration && item.passages && items.includes(item)) {
-      item.passages = item.passages.filter(({offset,content})=>!item.evidenceFacts.some(fact=>fact.text===content) &&
-        ![...item.passages!,{offset:item.offset,content:item.content}].some(parent=>parent.offset<offset &&
-          Array.from(parent.content).length>offset-parent.offset && Array.from(parent.content).slice(offset-parent.offset,
-            offset-parent.offset+Array.from(content).length).join("")===content));
+      item.passages = item.passages.filter(p=>requiredContexts.some(context=>containsContext(p,context)) ||
+        (!item.evidenceFacts.some(fact=>fact.text===p.content) &&
+        ![...item.passages!,item].some(parent=>parent.offset<p.offset && containsContext(parent,p))));
       if (!item.passages.length) delete item.passages;
     }
   }
@@ -597,7 +683,7 @@ function contextInView(db:DatabaseSync, scope:string, query:string, language:str
     else grouped.set(id, relation);
   }
   relations.splice(0, relations.length, ...grouped.values());
-  if (duplicatePassage && !relations.length) {
+  if (duplicatePassage && !relations.length && !itemsWithRequiredContext.has(duplicatePassage.item)) {
     const {item, passage, evidence, refs, refMap, anchor, matchesSnapshot} = duplicatePassage;
     const anchorIndex = refMap.get(anchor);
     const existingAnchor = anchorIndex === undefined ? undefined : item.refs[anchorIndex];
